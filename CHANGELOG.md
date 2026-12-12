@@ -21,6 +21,10 @@ traffic; its egress must not change).
   `POND_ZERO_YOUTUBE_PROBE` decides whether master rejoins
   youtube rotation through warp -- separate operator call.
 - tests: proxy flags youtube-only/unset-direct both sides.
+- probe verdict: simulate via proxy clean (format 251, 10.5s),
+  one master probe job completed ~35s, wall streak 0. proxy env
+  left set, probe env removed, zero sources unchanged pending
+  oz decision on permanent master-via-warp.
 
 ## 1.5.4 — 2026-12-12
 

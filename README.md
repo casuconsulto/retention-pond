@@ -196,9 +196,12 @@ itself, despite having strong main-character energy in this readme:
   change. `POND_YTDLP_PROXY=socks5://127.0.0.1:40000` in `.env`
   routes master youtube downloads (only) through it; unset is
   direct. delegate program takes the same env with the same
-  youtube-only semantics. whether master rejoins youtube
-  rotation through warp is decided by one-shot probe
-  (`POND_ZERO_YOUTUBE_PROBE`), not by the lever existing.
+  youtube-only semantics. verdict Dec 12: simulate through the
+  proxy selected a real format (no 403/storyboard) and the
+  one-shot probe job completed on master in ~35s -- warp egress
+  is not walled where ec2 direct is. proxy env left set, probe
+  env removed, zero still soundcloud,suno pending oz's call on
+  master rejoining youtube rotation through warp permanently.
 - **restart the service after config changes** (`.env`, `cookies.txt`).
 - **the passcode is shared.** anyone holding it can make the box
   download arbitrary urls and write files. keep it with staff only.
