@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.4"
+VERSION = "1.5.5"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -108,6 +108,21 @@ ACOUSTID_KEY = ENV.get("ACOUSTID_KEY", "")
 # server call authed routes without the passcode or session secret.
 # Empty = disabled, cookie auth unchanged.
 POND_MACHINE_TOKEN = ENV.get("POND_MACHINE_TOKEN", "")
+# yt-dlp proxy lever (1.5.5): POND_YTDLP_PROXY=socks5://127.0.0.1:40000
+# routes ONLY master youtube downloads through that proxy (e.g.
+# cloudflare warp in proxy mode on a walled ec2 egress -- per-app
+# socks5, box egress and caddy/api traffic untouched). unset =
+# direct, current behavior. soundcloud downloads never use it:
+# the wall is youtube-shaped and other sources keep their egress.
+YTDLP_PROXY = ENV.get("POND_YTDLP_PROXY", "").strip()
+
+
+def _ytdlp_proxy_flags(source):
+    """[--proxy, url] for youtube downloads when POND_YTDLP_PROXY
+    is set, else []. youtube-only by design (see above)."""
+    if source == "youtube" and YTDLP_PROXY:
+        return ["--proxy", YTDLP_PROXY]
+    return []
 
 # ---------------------------------------------------------------- config
 # retention-pond 1.0.0: the la.playa-isms used to be hardcoded below;
@@ -165,7 +180,7 @@ if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
-MB_UA = "retention-pond/1.5.4 (https://tunes.casuconsulto.click; oz)"
+MB_UA = "retention-pond/1.5.5 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
 state_lock = threading.Lock()
@@ -2282,7 +2297,8 @@ def process_job(job):
             # available" (Dec 11, 2026 -- that hid the root cause of
             # a 323-job failure batch). stderr is captured, so the
             # warnings cost nothing and get logged on failure below.
-            cmd = [YTDLP, "--no-playlist"] + YTDLP_FLAGS + [
+            cmd = [YTDLP, "--no-playlist"] + YTDLP_FLAGS + \
+                   _ytdlp_proxy_flags(source) + [
                    "-f", "bestaudio/best", "--write-info-json",
                    "-o", out_tmpl, url]
             p = None

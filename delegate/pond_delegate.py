@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-DELEGATE_VERSION = "1.3.0"
+DELEGATE_VERSION = "1.4.0"
 LRCLIB_API = "https://lrclib.net/api/get"
 USER_AGENT = "pond-delegate/%s" % DELEGATE_VERSION
 
@@ -205,6 +205,7 @@ class Config:
     ytdlp_bin: str = "yt-dlp"
     cookies_file: str = None
     no_check_certificates: bool = False
+    ytdlp_proxy: str = None
     hostname: str = ""
 
     @classmethod
@@ -285,12 +286,19 @@ class Config:
         # yt-dlp only, never to master traffic.
         no_check = (env.get("POND_NO_CHECK_CERTIFICATES") or "") \
             .strip().lower() in ("1", "true", "yes", "on")
+        # POND_YTDLP_PROXY (delegate 1.4.0): route youtube
+        # downloads through a local socks5/http proxy (e.g.
+        # cloudflare warp proxy mode) without touching the
+        # delegate host's egress or master traffic. youtube-only,
+        # mirroring master 1.5.5; unset = direct.
+        ytdlp_proxy = (env.get("POND_YTDLP_PROXY") or "").strip() or None
 
         return cls(master_url=master_url, token=token, sources=sources,
                    dropped_sources=dropped, concurrency=concurrency,
                    workdir=workdir, ytdlp_bin=ytdlp_bin,
                    cookies_file=cookies_file,
                    no_check_certificates=no_check,
+                   ytdlp_proxy=ytdlp_proxy,
                    hostname=socket.gethostname())
 
     def source_cap(self, source):
@@ -903,7 +911,8 @@ class JobFailure(Exception):
         self.wall_signature = bool(wall_signature)
 
 
-def build_ytdlp_cmd(config, url, out_tmpl, which=shutil.which,
+def build_ytdlp_cmd(config, url, out_tmpl, source="youtube",
+                    which=shutil.which,
                     exists=os.path.exists):
     """the yt-dlp download command, mirroring master's pipeline.
 
@@ -918,6 +927,9 @@ def build_ytdlp_cmd(config, url, out_tmpl, which=shutil.which,
     youtube until the n-challenge bites) rather than die on an
     unknown-runtime error. --no-check-certificates only when the
     operator explicitly opted in (vm mitm test instance).
+    --proxy only for youtube and only when POND_YTDLP_PROXY is set
+    (warp proxy mode on a walled egress; master traffic and
+    soundcloud keep the host egress).
     """
     cmd = [config.ytdlp_bin, "--no-playlist"]
     if config.cookies_file and exists(config.cookies_file):
@@ -926,6 +938,8 @@ def build_ytdlp_cmd(config, url, out_tmpl, which=shutil.which,
         cmd += ["--js-runtimes", "node"]
     if config.no_check_certificates:
         cmd += ["--no-check-certificates"]
+    if source == "youtube" and config.ytdlp_proxy:
+        cmd += ["--proxy", config.ytdlp_proxy]
     cmd += ["-f", "bestaudio/best", "--write-info-json",
             "-o", out_tmpl, url]
     return cmd
@@ -1115,7 +1129,7 @@ def run_pipeline(config, lease, store):
     os.makedirs(tmpdir, exist_ok=True)
     try:
         out_tmpl = os.path.join(tmpdir, "audio.%(ext)s")
-        cmd = build_ytdlp_cmd(config, url, out_tmpl)
+        cmd = build_ytdlp_cmd(config, url, out_tmpl, source=source)
         proc = None
         for attempt in range(3):
             try:

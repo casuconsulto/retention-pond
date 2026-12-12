@@ -311,6 +311,20 @@ class YtdlpCmdTests(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--cookies") + 1],
                          "/tmp/cookies.txt")
 
+    def test_proxy_youtube_only_when_set(self):
+        # delegate 1.4.0: POND_YTDLP_PROXY, youtube-only
+        cmd = pd.build_ytdlp_cmd(self.cfg(), "u", "t",
+                                 which=lambda name: None)
+        self.assertNotIn("--proxy", cmd)
+        cfg = self.cfg(POND_YTDLP_PROXY="socks5://127.0.0.1:40000")
+        cmd = pd.build_ytdlp_cmd(cfg, "u", "t", source="youtube",
+                                 which=lambda name: None)
+        self.assertEqual(cmd[cmd.index("--proxy") + 1],
+                         "socks5://127.0.0.1:40000")
+        cmd = pd.build_ytdlp_cmd(cfg, "u", "t", source="soundcloud",
+                                 which=lambda name: None)
+        self.assertNotIn("--proxy", cmd)
+
     def test_js_runtimes_only_when_node_present(self):
         cmd = pd.build_ytdlp_cmd(self.cfg(), "u", "t",
                                  which=lambda name: "/usr/bin/node")

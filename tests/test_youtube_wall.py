@@ -121,5 +121,25 @@ class BreakerTest(unittest.TestCase):
         self.assertTrue(self._claim(later))
 
 
+
+
+class YtdlpProxyLeverTest(unittest.TestCase):
+    """1.5.5: POND_YTDLP_PROXY routes youtube downloads only."""
+
+    def tearDown(self):
+        app.YTDLP_PROXY = ""
+
+    def test_unset_is_direct(self):
+        app.YTDLP_PROXY = ""
+        self.assertEqual(app._ytdlp_proxy_flags("youtube"), [])
+
+    def test_set_applies_to_youtube_only(self):
+        app.YTDLP_PROXY = "socks5://127.0.0.1:40000"
+        self.assertEqual(app._ytdlp_proxy_flags("youtube"),
+                         ["--proxy", "socks5://127.0.0.1:40000"])
+        self.assertEqual(app._ytdlp_proxy_flags("soundcloud"), [])
+        self.assertEqual(app._ytdlp_proxy_flags("suno"), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
