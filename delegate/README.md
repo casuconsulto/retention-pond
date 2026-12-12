@@ -67,6 +67,7 @@ all config is environment variables:
 | `POND_DELEGATE_WORKDIR` | no | `./delegate-work` | scratch + held artifacts + `hold-state.json`. needs room for a few mp3s and whatever accumulates during a master outage |
 | `YTDLP_BIN` | no | `yt-dlp` | yt-dlp binary path, e.g. `~/pond-delegate-venv/bin/yt-dlp` |
 | `COOKIES_FILE` | no | — | youtube cookies.txt for *this* delegate (see below). only passed to yt-dlp if set and the file exists |
+| `POND_YTDLP_PROXY` | no | — | proxy url (e.g. `socks5://127.0.0.1:40000`, cloudflare warp proxy mode) for youtube downloads only; soundcloud and master traffic keep host egress (delegate 1.4.0) |
 | `POND_NO_CHECK_CERTIFICATES` | no | off | `=1` adds `--no-check-certificates` to yt-dlp and logs loudly at every startup. vm mitm test instance only — see security notes |
 
 run it in the foreground to check the wiring:

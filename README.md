@@ -10,7 +10,7 @@ per instance, operated by staff, not by end users. a pond, technically.
 things go in, tagged mp3s come out, and occasionally youtube stands on
 the bank throwing 403s at the water.
 
-this is v1.5.4. it descends from tunes-add 1.1.2, the service that powers
+this is v1.5.5. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -189,6 +189,16 @@ itself, despite having strong main-character energy in this readme:
   future wall shape), master stays out of youtube rotation via
   `POND_ZERO_SOURCES` until a probe says otherwise. update provider
   and plugin together; mismatched versions are the classic breakage.
+- **warp proxy egress (ec2, Dec 12, 2026).** cloudflare-warp
+  2026.9.3927.0 in proxy mode (`warp-cli mode proxy`, socks5
+  `127.0.0.1:40000`) -- per-app only, never whole-box tunnel:
+  ec2 serves caddy/api traffic and its default egress must not
+  change. `POND_YTDLP_PROXY=socks5://127.0.0.1:40000` in `.env`
+  routes master youtube downloads (only) through it; unset is
+  direct. delegate program takes the same env with the same
+  youtube-only semantics. whether master rejoins youtube
+  rotation through warp is decided by one-shot probe
+  (`POND_ZERO_YOUTUBE_PROBE`), not by the lever existing.
 - **restart the service after config changes** (`.env`, `cookies.txt`).
 - **the passcode is shared.** anyone holding it can make the box
   download arbitrary urls and write files. keep it with staff only.
@@ -627,7 +637,7 @@ a library entry — the pond's permanent record of a track: `id`
 `GET /api/status` answers:
 
 ```json
-{"version": "1.5.4", "max_workers": 3,
+{"version": "1.5.5", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},

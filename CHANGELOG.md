@@ -1,5 +1,27 @@
 # changelog
 
+## 1.5.5 — 2026-12-12
+
+yt-dlp proxy lever (delegate 1.4.0). oz decision dec 12: try
+cloudflare warp for the walled ec2 egress, proxy mode only --
+per-app socks5, never whole-box tunnel (ec2 serves caddy/api
+traffic; its egress must not change).
+
+- `POND_YTDLP_PROXY=socks5://127.0.0.1:40000` in master `.env`
+  routes ONLY master youtube downloads through the proxy
+  (`--proxy` in the download invocation). unset = direct,
+  current behavior. soundcloud/suno never use it.
+- delegate program: same env, same youtube-only semantics
+  (`build_ytdlp_cmd(..., source=...)`); master traffic never
+  proxied.
+- ec2 setup: cloudflare-warp 2026.9.3927.0 from cloudflare's
+  noble apt repo, `warp-cli registration new`, `mode proxy`,
+  port 40000, connected; socks5 egress differs from ec2 ip,
+  direct egress unchanged. one-shot probe via
+  `POND_ZERO_YOUTUBE_PROBE` decides whether master rejoins
+  youtube rotation through warp -- separate operator call.
+- tests: proxy flags youtube-only/unset-direct both sides.
+
 ## 1.5.4 — 2026-12-12
 
 operator concurrency grant (delegate 1.3.0). oz decision dec 12:
