@@ -101,7 +101,8 @@ venv/bin/python app.py          # listens on 127.0.0.1:8471 by default
 ```
 
 or as a service (edit the paths in `tunes-add.service` to match your
-box first):
+box first; this is the generic bare-metal shape for your own box —
+oz's instance deploys per the deploy section below, not by hand):
 
 ```sh
 sudo cp tunes-add.service /etc/systemd/system/
@@ -143,6 +144,36 @@ the defaults reproduce oz's instance exactly, la.playa-isms and all):
   `127.0.0.1` only — put caddy (or any reverse proxy) in front of it
   for anything public; never expose the port directly. localhost is
   the pond's fence; caddy is the gate with a name on it.
+
+## deploy (oz's instance)
+
+deploys go through the deployment driver, not by hand:
+`~/workspace/deploy-budget/driver/deploy.py <slug> [--channel preview]`
+with the `--what` / `--why-prod` / `--verified` reason fields, and a
+deploy only counts as successful when the driver's per-deploy token
+is observed live at `/.deploy-token` on the deployed surface.
+preview-first where a preview surface exists
+(`<label>.preview.casuconsulto.click`).
+
+honest gap, stated rather than papered over: this service has no
+entry in `~/workspace/deploy-budget/registry.json` yet — the
+registry's `retention-pond-page` slug is a vercel page
+(`retention-pond-page.vercel.app`, no source dir recorded), not this
+service, so there is no slug to hand the driver for the pond today.
+the bootstrap is a registry entry for the service as a
+service-channel project (systemd unit + caddy handling + env-file
+assembly in its manifest), plus a preview vhost if it gets a preview
+surface; until that lands, the driver cannot ship this repo and
+nobody should improvise a slug. what that manifest has to encode is
+the manual shape documented above: clone/pull the repo on the box,
+install the requirements into the venv, place `.env` and
+`cookies.txt` with tight permissions, copy `tunes-add.service` to
+`/etc/systemd/system/`, `systemctl daemon-reload`,
+`systemctl enable --now tunes-add`, and caddy in front per
+`caddy/tunes-add.caddyfile`. the bare-metal install above stays as
+the documented path for anyone running their own pond; it is the
+spec the manifest encodes, not oz's deploy procedure anymore. the
+pond has opinions about metadata; it can have a manifest too.
 
 ## the operator's checklist (the honest part)
 
