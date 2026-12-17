@@ -10,7 +10,7 @@ per instance, operated by staff, not by end users. a pond, technically.
 things go in, tagged mp3s come out, and occasionally youtube stands on
 the bank throwing 403s at the water.
 
-this is v1.5.5. it descends from tunes-add 1.1.2, the service that powers
+this is v1.6.0. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -248,21 +248,21 @@ the bank out from under a client.
 
 | method + path | auth | what it does |
 |---|---|---|
-| `GET /api/status` | public | version, `max_workers`, disk totals/free/used + music-audio bytes, queue counts by status |
+| `GET /api/status` | public; authed variant with session/machine bearer (1.6.0) | version, `max_workers`, disk totals/free/used + music-audio bytes, queue counts by status; public payload carries no queue contents/titles. authed adds `counts` (queued/running/failed/done), `oldest_queued_at` + `oldest_queued_age_seconds`, `delegates_online`, `delegates_walled`, `workers` + `worker_state` |
 | `GET /api/library.json` | public | completed downloads, oldest first |
 | `GET /api/login` | public | returns a message; the real login is the post below |
 | `POST /api/login` | passcode in body | sha-256 compare; sets the session cookie on success |
-| `GET /api/search?q=…&source=youtube\|soundcloud\|suno&offset=…&limit=…` | passcode session | search results, paged (10/page; offset cap 190). suno returns 501 — suno search is auth-gated, url paste is the supported route |
-| `GET /api/queue` | passcode session | all jobs, newest first, with status + errors; reading it sweeps done jobs older than 1 hour into the download history (see below) |
+| `GET /api/search?q=…&source=youtube\|soundcloud\|suno&offset=…&limit=…` | passcode session or machine bearer | search results (`id/title/uploader/duration/url/source`), paged (offset cap 190, limit ≤20), each annotated `state: in_library\|queued\|tombstoned\|null` + `position`/`library_id` (1.6.0). suno returns 501 — suno search is auth-gated, url paste is the supported route; unknown source 400s, no silent youtube fallback |
+| `GET /api/queue` | passcode session or machine bearer | all jobs, newest first, with status + errors; items also carry additive `id`/`created_at`/`artist`/`origin`/`requester`/`position` (1-based among queued in claim order, else null) alongside the legacy keys (1.6.0); reading it sweeps done jobs older than 1 hour into the download history (see below) |
 | `GET /api/history` | passcode session | download history: done jobs that left the active queue, newest first, capped at the last 100 |
 | `POST /api/clear-done` | passcode session | moves ALL done jobs from the active queue to history immediately, regardless of age; returns `{"ok": true, "moved": N}` |
-| `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`, plus optional `explicit: true` — see the ledger below), a playlist/set/album expansion (`{playlist_url}`), or a batch of known entries (`{source, entries: [{id, title, url}]}` — see batch enqueue below); dedup by origin id; returns `{queued, skipped, truncated, skipped_present, skipped_deleted}` for a playlist or batch, or the same fields plus `status: "queued"\|"already"\|"deleted"` for a single track |
-| `POST /api/retry` | passcode session | re-queues a failed job by `job_id` (only failed jobs) |
+| `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`, plus optional `explicit: true` — see the ledger below), a playlist/set/album expansion (`{playlist_url}`), or a batch of known entries (`{source, entries: [{id, title, url}]}` — see batch enqueue below); dedup by origin id; returns `{queued, skipped, truncated, skipped_present, skipped_deleted}` for a playlist or batch, or the same fields plus `status: "queued"\|"already"\|"deleted"` for a single track. 1.6.0 adds the machine shape `{url, origin, title?, override_tombstone?}` (bare track url, url is source authority) answering distinct `status: "queued"\|"in_library"\|"already_queued"\|"tombstoned"` with `id`/`position`/`library_id`; legacy single shape keeps its status values and gains `dedupe_status` + `id`/`position` additively; `origin` on any shape persists on the job (and history) |
+| `POST /api/retry` | passcode session or machine bearer | re-queues a failed job by `{id}` (legacy `{job_id}` also works; only failed jobs); returns `{ok, id, job_id, status: "queued", position}` |
 | `POST /api/delete` | passcode session | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json`, its mp3 + cover jpg from disk, and its download-history rows, and tombstones it in the ledger; returns `{ok, id, deleted, history_purged, queue_purged}`; 404 when the id is not in the library |
 | `POST /api/tags` | passcode session | manual id3 editor (1.5.0): single `{id, artist?, title?, album?, year?, track_number?, lyrics?}` → `{ok, entry}`, or bulk `{ids, set:{artist?, album?}}` (ids cap 500) → per-id `{results:[{id, ok, entry?\|error?}]}`, partial success, each track atomic; downloaded tracks only, seed/unknown 404 like delete |
 | `POST /api/retag` | passcode session | manual correction re-trigger (1.5.0): `{ids:[…]}` or `{all:true}`, optional `force`/`dry_run`; async → `{job_id, queued}`, progress at `GET /api/retag/<job_id>` |
 | `GET /api/retag/<job_id>` | passcode session | `{state, done, total, changed, skipped_manual, errors, …}` plus per-track audit results |
-| `POST /api/cancel` | passcode session | cancels a job by `job_id`; queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400 |
+| `POST /api/cancel` | passcode session or machine bearer | cancels a job by `{id}` (legacy `{job_id}` also works); queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400; returns `{ok, id, job_id, status: "cancelled"\|"cancelling"}` |
 
 job lifecycle: `queued → downloading → tagging → done | failed`.
 3 workers (delegate-zero, below), 5s cooldown per worker after
@@ -671,9 +671,9 @@ a library entry — the pond's permanent record of a track: `id`
 `GET /api/status` answers:
 
 ```json
-{"version": "1.5.5", "max_workers": 3,
+{"version": "1.6.0", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
- "queue": {"queued": 0, "downloading": 0, "done": 0, "failed": 0},
+ "queue": {"queued": 0, "downloading": 0, "tagging": 0, "running": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},
  "youtube_probe": "off",
  "delegates": [{"delegate_id": "dlg_zero", "name": "master", "online": true,
@@ -695,6 +695,55 @@ suno/soundcloud/youtube url is never processed as whatever the ui
 dropdown happened to hold. supported inputs: bare suno clip id,
 `suno.com/song/<id>`, `suno.com/playlist/<id>`, `suno.com/album/<id>`,
 youtube video/playlist, soundcloud track/set.
+
+**the :music.pond machine contract (1.6.0).** server-to-server
+callers (the tcpbot plugin) authenticate with the machine bearer
+(`POND_MACHINE_TOKEN`, name only — the value lives in `.env`, never
+in git or logs) on the same authed routes the session cookie opens;
+delegate tokens stay scoped to `/api/delegate/*` and are rejected
+here as everywhere else. the shapes:
+
+- `GET /api/status` with the bearer adds `counts`
+  (queued/running/downloading/tagging/failed/done/total),
+  `oldest_queued_at` + `oldest_queued_age_seconds` (null when
+  nothing is queued), `delegates_online`, `delegates_walled`
+  (`[{name, sources}]`, wall state walled/cooldown only), `workers`
+  (`{max_workers, running, state, master_online, master_sources}`)
+  and `worker_state` (busy/idle). without a valid credential the
+  payload is the public one: counts and delegate roster, no queue
+  contents, titles, or requesters.
+- `GET /api/queue` items are the legacy job dicts plus `id`
+  (= `job_id`), `created_at` (= `added_at`), `artist`, `origin` /
+  `requester` (null when unattributed), and `position` (1-based
+  among queued jobs in claim order; null for running/done/failed).
+  `GET /api/history` items get the same aliases.
+- `GET /api/search?q=&source=youtube|soundcloud&limit=8` results
+  carry `state: in_library|queued|tombstoned|null` from a
+  ledger+queue lookup on (source, origin_id), plus `position` when
+  queued and `library_id` when in_library/tombstoned.
+- `POST /api/enqueue {url, origin}` queues one track by url
+  (youtube/soundcloud/suno track urls; playlist/set urls 400 and
+  belong to `playlist_url`; soundcloud urls resolve the numeric
+  track id via yt-dlp so dedupe matches search-queued jobs).
+  answers `{status, id, position, source, origin_id, origin, ...}`
+  plus the counts fields, where status is exactly one of
+  `queued` (id = new job id, position = queue position),
+  `already_queued` (id = existing job id, position when queued,
+  `job_status` when running), `in_library` / `tombstoned`
+  (id = library id, title/artist named, nothing queued).
+  a tombstone is bypassed only by `override_tombstone: true` in
+  this shape — the legacy `explicit` flag does not count here, so
+  revival is always a deliberate, separately-gated act (tcpbot
+  gates it at acl100). `origin` (e.g. `irc:<authname>`, ≤128 chars,
+  no control chars) persists on the job, rides into history, and
+  lands on the library entry at completion; it is accepted on the
+  legacy single/playlist/batch shapes too, where bulk shapes still
+  never bypass tombstones.
+- `POST /api/retry {id}` / `POST /api/cancel {id}` (legacy
+  `{job_id}` accepted) return the job id and its resulting status.
+
+pause/bump/delete/drain are deliberately not in this contract
+(v2, per the :music.pond spec).
 
 ## running a second instance
 

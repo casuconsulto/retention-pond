@@ -22,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.5"
+VERSION = "1.6.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -180,7 +180,7 @@ if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
-MB_UA = "retention-pond/1.5.5 (https://tunes.casuconsulto.click; oz)"
+MB_UA = "retention-pond/1.6.0 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
 state_lock = threading.Lock()
@@ -535,6 +535,176 @@ def clear_done_to_history():
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# ------------------------------------------------- :music.pond api (1.6.0)
+# pond-side gaps for the tcpbot :music.pond commands (oz build go
+# dec 17, 2026; spec ~/workspace/specs/music-pond.md in oz's tree):
+# requester attribution (origin persisted on job + history, since
+# history rows are the same job dicts), distinct dedupe statuses on
+# single-track enqueue, search-result annotation, authed status
+# detail. everything here is additive: legacy shapes keep their
+# fields and status values, new fields ride alongside.
+ORIGIN_MAX = 128
+ACTIVE_STATUSES = ("queued", "downloading", "tagging")
+
+
+def _clean_origin(value):
+    """Validate an enqueue origin tag (e.g. 'irc:<authname>').
+    Returns (origin_or_None, error_or_None). Absent/empty is fine --
+    attribution is audit, not a gate; the acl gate is tcpbot-side."""
+    if value is None:
+        return None, None
+    if not isinstance(value, str):
+        return None, "origin must be a string"
+    origin = value.strip()
+    if not origin:
+        return None, None
+    if len(origin) > ORIGIN_MAX or \
+            re.search(r"[\x00-\x1f\x7f]", origin):
+        return None, "origin too long or contains control chars"
+    return origin, None
+
+
+def _queue_position_locked(job_id):
+    """1-based position among queued jobs in claim order (queue list
+    order is claim order -- see claim_jobs), or None when the job is
+    not queued. Caller holds state_lock."""
+    pos = 0
+    for j in queue:
+        if j.get("status") == "queued" and not j.get("cancelled"):
+            pos += 1
+            if j.get("job_id") == job_id:
+                return pos
+    return None
+
+
+def _track_state_locked(source, origin_id):
+    """Where one track stands, for search annotation + enqueue
+    dedupe. Caller holds state_lock. Returns a dict:
+      state: in_library | queued | tombstoned | None
+      library_entry / job / ledger_entry: the evidence, when present
+      position: queue position when the active job is queued
+    precedence: library presence wins over a tombstone (the
+    backfill note's rule), an active job wins over a tombstone (an
+    explicit redownload in flight), a tombstone wins over a stale
+    ledger-present row with no library entry."""
+    origin_id = str(origin_id) if origin_id is not None else None
+    if not source or not origin_id:
+        return {"state": None}
+    for e in library:
+        e_source = e.get("source")
+        prefix_source, e_origin = _split_library_id(e.get("id"))
+        if (e_source or prefix_source) == source and \
+                str(e_origin) == origin_id:
+            return {"state": "in_library", "library_entry": e}
+    if source == "suno" and origin_id in seed_clip_ids():
+        return {"state": "in_library", "library_entry": None}
+    for j in queue:
+        if j.get("source") == source and \
+                str(j.get("origin_id")) == origin_id and \
+                j.get("status") in ACTIVE_STATUSES:
+            return {"state": "queued", "job": j,
+                    "position": _queue_position_locked(j.get("job_id"))}
+    entry = _ledger_find_locked(source, origin_id)
+    if entry is not None and entry.get("state") == "deleted":
+        return {"state": "tombstoned", "ledger_entry": entry}
+    # ledger-present with no library entry (crash mid-delete, hand
+    # edit) is NOT in_library: enqueue would queue it, and the
+    # annotation must not promise otherwise.
+    return {"state": None}
+
+
+def _job_view(job, position=None):
+    """Queue/history item for the wire: the legacy job dict plus
+    additive aliases the tcpbot contract names (id, created_at,
+    artist, origin/requester, position). Legacy keys untouched, so
+    the /add ui reads the same shape it always has."""
+    view = dict(job)
+    view["id"] = job.get("job_id")
+    view["created_at"] = job.get("added_at")
+    view["artist"] = job.get("artist") or \
+        job.get("supplied_artist") or ""
+    view["title"] = job.get("title") or ""
+    view["error"] = job.get("error")
+    origin = job.get("origin") or job.get("requester")
+    view["origin"] = origin
+    view["requester"] = origin
+    view["position"] = position
+    return view
+
+
+def _job_views_locked(jobs):
+    """_job_view for a list, positions computed against the live
+    queue. Caller holds state_lock."""
+    return [_job_view(j, _queue_position_locked(j.get("job_id"))
+                      if j.get("status") == "queued" else None)
+            for j in jobs]
+
+
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
+_SUNO_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE)
+
+
+def _parse_track_url(url):
+    """Classify a single-track url for the {url, origin} enqueue
+    shape. Returns (source, origin_id_or_None, canonical_url,
+    error_or_None). origin_id is None for soundcloud: the numeric
+    track id is not in the url, so the caller resolves it via
+    yt-dlp (the same lookup playlist_url expansion does) -- using
+    the artist/track slug as origin_id would dedupe-miss against
+    search-queued jobs, which carry the numeric id. Playlist/set
+    urls are an error here, not a silent expansion: distinct
+    single-track dedupe statuses cannot describe 200 tracks, and
+    the playlist_url shape already owns that job."""
+    if not isinstance(url, str) or not url.strip():
+        return None, None, None, "missing url"
+    url = url.strip()
+    try:
+        p = urllib.parse.urlparse(url)
+    except Exception:
+        return None, None, None, "not a url"
+    host = (p.netloc or "").lower().split("@")[-1].split(":")[0]
+    path = p.path or ""
+    if host in ("youtube.com", "www.youtube.com", "m.youtube.com",
+                "music.youtube.com", "youtu.be", "www.youtu.be"):
+        qs = urllib.parse.parse_qs(p.query)
+        vid = (qs.get("v") or [None])[0]
+        if not vid:
+            m = re.match(r"^/(?:shorts|live|embed|v)/([^/]+)", path)
+            if m:
+                vid = m.group(1)
+            elif host.endswith("youtu.be"):
+                vid = path.strip("/").split("/")[0] or None
+        if vid and _YT_ID_RE.match(vid):
+            return ("youtube", vid,
+                    "https://www.youtube.com/watch?v=" + vid, None)
+        return (None, None, None,
+                "not a youtube track url (playlist urls go through "
+                "playlist_url)")
+    if host in ("suno.com", "www.suno.com"):
+        m = re.search(r"/song/([0-9a-f-]{36})", path, re.IGNORECASE)
+        if m and _SUNO_ID_RE.match(m.group(1)):
+            return ("suno", m.group(1),
+                    "https://suno.com/song/" + m.group(1), None)
+        return (None, None, None,
+                "not a suno song url (playlist/album urls go "
+                "through playlist_url)")
+    if host in ("soundcloud.com", "www.soundcloud.com",
+                "m.soundcloud.com"):
+        parts = [x for x in path.split("/") if x]
+        if len(parts) == 2 and parts[1] != "sets":
+            return ("soundcloud", None,
+                    "https://soundcloud.com/%s/%s" % tuple(parts),
+                    None)
+        return (None, None, None,
+                "not a soundcloud track url (sets go through "
+                "playlist_url)")
+    return (None, None, None,
+            "unsupported url: youtube, soundcloud and suno track "
+            "urls only")
 
 
 # ---------------------------------------------------------------- helpers
@@ -2504,6 +2674,7 @@ def process_job(job):
             "mb_recording_id": correction["mb_recording_id"],
             "acoustid_id": correction["acoustid_id"],
             "supplied_artist": correction["supplied_artist"],
+            "origin": job.get("origin") or job.get("requester"),
             "manual_fields": [],
             "year": int(tags["date"][:4]) if (tags.get("date") or "")[:4].isdigit() else None,
             "track_number": None,
@@ -3357,7 +3528,8 @@ class Handler(BaseHTTPRequestHandler):
             with state_lock:
                 jobs = sorted(queue, key=lambda j: j.get("added_at", ""),
                               reverse=True)
-            return self._json(200, jobs)
+                views = _job_views_locked(jobs)
+            return self._json(200, views)
         m = re.fullmatch(r"/api/retag/([^/]+)", path)
         if m:
             if not self._require_auth():
@@ -3370,7 +3542,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             with state_lock:
-                hist = list(history)
+                hist = _job_views_locked(list(history))
             return self._json(200, hist)
         self._json(404, {"error": "not found"})
 
@@ -4075,6 +4247,8 @@ class Handler(BaseHTTPRequestHandler):
                     "mb_recording_id": correction["mb_recording_id"],
                     "acoustid_id": correction["acoustid_id"],
                     "supplied_artist": correction["supplied_artist"],
+                    "origin": job.get("origin")
+                        or job.get("requester"),
                     "manual_fields": [],
                     "year": int(correction["tags"]["date"][:4])
                             if (correction["tags"].get("date")
@@ -4182,22 +4356,37 @@ class Handler(BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "disposition": disposition})
 
     def _status(self):
+        # public payload (1.6.0 note): counts/delegates/disk only --
+        # no queue contents, titles, or requesters, ever. The authed
+        # variant (session cookie or machine bearer) adds counts by
+        # the tcpbot names, oldest-queued age, delegate online/walled
+        # summary, and worker state; a wrong/absent credential just
+        # gets the public payload, status stays public.
         usage = shutil.disk_usage(AUDIO_ROOT)
+        is_authed = authed(self)
+        now = time.time()
         with state_lock:
-            counts = {"queued": 0, "downloading": 0, "done": 0, "failed": 0}
+            counts = {"queued": 0, "downloading": 0, "tagging": 0,
+                      "running": 0, "done": 0, "failed": 0}
+            oldest_queued_at = None
             for j in queue:
                 s = j.get("status")
-                if s in ("queued",):
+                if s == "queued":
                     counts["queued"] += 1
+                    added = j.get("added_at")
+                    if added and (oldest_queued_at is None
+                                  or added < oldest_queued_at):
+                        oldest_queued_at = added
                 elif s in ("downloading", "tagging"):
-                    counts["downloading"] += 1
+                    counts[s] += 1
+                    counts["running"] += 1
                 elif s == "done":
                     counts["done"] += 1
                 elif s == "failed":
                     counts["failed"] += 1
-            delegate_status = _delegate_status_locked(time.time())
+            delegate_status = _delegate_status_locked(now)
             probe_state = _youtube_probe_state()
-        self._json(200, {
+        payload = {
             "version": VERSION,
             "max_workers": MAX_WORKERS,
             "disk": {"total_bytes": usage.total, "free_bytes": usage.free,
@@ -4209,7 +4398,40 @@ class Handler(BaseHTTPRequestHandler):
             # available|consumed|off
             "youtube_probe": probe_state,
             "delegates": delegate_status,
-        })
+        }
+        if is_authed:
+            oldest_dt = _parse_iso(oldest_queued_at)
+            walled = []
+            for d in delegate_status:
+                sources = [src for src, w in (d.get("wall") or {}).items()
+                           if w.get("state") in ("walled", "cooldown")]
+                if sources:
+                    walled.append({"name": d.get("name"),
+                                   "sources": sources})
+            master = next((d for d in delegate_status
+                           if d.get("is_zero")), {})
+            payload.update({
+                "authed": True,
+                "counts": dict(counts, total=sum(
+                    counts[k] for k in
+                    ("queued", "running", "done", "failed"))),
+                "oldest_queued_at": oldest_queued_at,
+                "oldest_queued_age_seconds": (
+                    max(0.0, now - oldest_dt.timestamp())
+                    if oldest_dt else None),
+                "delegates_online": sum(
+                    1 for d in delegate_status if d.get("online")),
+                "delegates_walled": walled,
+                "workers": {
+                    "max_workers": MAX_WORKERS,
+                    "running": counts["running"],
+                    "state": "busy" if counts["running"] else "idle",
+                    "master_online": bool(master.get("online")),
+                    "master_sources": master.get("sources") or [],
+                },
+                "worker_state": "busy" if counts["running"] else "idle",
+            })
+        self._json(200, payload)
 
     def _login(self):
         data = self._body()
@@ -4251,6 +4473,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(501, {"error": "suno search needs a signed-in "
                                             "session; paste a suno.com song, "
                                             "playlist or album URL instead"})
+        if source not in ("youtube", "soundcloud"):
+            # no silent youtube fallback (1.6.0): an unknown provider
+            # is an error naming the supported set, same rule the
+            # tcpbot search commands follow.
+            return self._json(400, {"error":
+                                    "unsupported source %r: youtube, "
+                                    "soundcloud (suno is url-paste "
+                                    "only)" % source})
         if source == "soundcloud":
             term = "scsearch%d:" % (offset + limit) + q
         else:
@@ -4268,20 +4498,34 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(429, {"error": "youtube rate-limited, retry in a bit"})
             return self._json(502, {"error": "search failed"})
         out = []
-        for r in results[:10]:
+        for r in results[:limit]:
             thumb = r.get("thumbnail")
             if not thumb:
                 thumbs = r.get("thumbnails") or []
                 if thumbs:
                     thumb = thumbs[-1].get("url")
             out.append({
-                "id": r.get("id"),
+                "id": str(r.get("id")) if r.get("id") is not None
+                      else None,
                 "title": r.get("title"),
                 "uploader": r.get("uploader") or r.get("channel"),
                 "duration": r.get("duration"),
                 "thumbnail": thumb,
                 "url": r.get("webpage_url"),
+                "source": source,
             })
+        # annotation (1.6.0): where each result already stands, via
+        # ledger+queue lookup on (source, origin_id), so a caller
+        # can mark [in library]/[queued]/[tombstoned] before add.
+        with state_lock:
+            for item in out:
+                track = _track_state_locked(source, item["id"])
+                item["state"] = track["state"]
+                item["position"] = track.get("position")
+                item["library_id"] = (
+                    _library_id(source, item["id"])
+                    if track["state"] in ("in_library", "tombstoned")
+                    and item["id"] else None)
         self._json(200, out)
 
     def _enqueue(self):
@@ -4299,6 +4543,21 @@ class Handler(BaseHTTPRequestHandler):
         playlist_url = data.get("playlist_url")
         entries = []
         album_name = ""
+        # :music.pond shape (1.6.0): {url, origin, title?,
+        # override_tombstone?} -- a bare track url with no id /
+        # playlist_url / entries. The url is the authority on
+        # source. This shape answers with the distinct dedupe
+        # statuses (queued|in_library|already_queued|tombstoned);
+        # legacy shapes keep their status values and gain
+        # dedupe_status additively. origin (requester attribution,
+        # e.g. irc:<authname>) is accepted on every shape and
+        # persisted on each queued job.
+        origin, origin_error = _clean_origin(data.get("origin"))
+        if origin_error:
+            return self._json(400, {"error": origin_error})
+        override_tombstone = bool(data.get("override_tombstone"))
+        url_shape = bool(data.get("url")) and not origin_id and \
+            not playlist_url and "entries" not in data
         # batch enqueue (1.3.0): {source, entries: [{id, title,
         # url}]} -- the caller already knows the tracks, so there
         # is NO lookup here at all (see BATCH_ENTRIES_MAX). the
@@ -4327,6 +4586,46 @@ class Handler(BaseHTTPRequestHandler):
                 source = "youtube"
         if is_batch:
             pass  # entries already validated above; no lookup
+        elif url_shape:
+            source, track_id, canonical_url, url_error = \
+                _parse_track_url(data.get("url"))
+            if url_error:
+                return self._json(400, {"error": url_error})
+            resolved_title = title if isinstance(title, str) else ""
+            if track_id is None:
+                # soundcloud: resolve the numeric track id (see
+                # _parse_track_url) with the same flat lookup a
+                # playlist_url submission makes.
+                try:
+                    results, p = yt_dlp_json(
+                        ["--flat-playlist", canonical_url], timeout=60)
+                except subprocess.TimeoutExpired:
+                    return self._json(504, {"error":
+                                            "track lookup timed out"})
+                if not results:
+                    if "429" in (p.stderr or ""):
+                        return self._json(429, {"error":
+                            "rate-limited, retry in a bit"})
+                    return self._json(502, {"error":
+                                            "track lookup failed"})
+                if len(results) != 1:
+                    return self._json(400, {"error":
+                        "url resolved to %d tracks; playlist/set "
+                        "urls go through playlist_url"
+                        % len(results)})
+                track_id = str(results[0].get("id") or "")
+                if not track_id:
+                    return self._json(502, {"error":
+                                            "track lookup failed"})
+                resolved_title = resolved_title or \
+                    results[0].get("title", "")
+                canonical_url = results[0].get("webpage_url") or \
+                    canonical_url
+            entries.append({"id": track_id, "title": resolved_title,
+                            "url": canonical_url,
+                            "artist": single_artist.strip(),
+                            "album": single_album.strip(),
+                            "_title_hint": True})
         elif source == "suno" and playlist_url:
             m = re.search(r"suno\.com/(?:playlist|album)/([0-9a-f-]{36})",
                           playlist_url)
@@ -4412,6 +4711,14 @@ class Handler(BaseHTTPRequestHandler):
         # url is safe: a one-track expansion (a pasted song link)
         # counts as deliberate, a real playlist stays filtered.
         explicit = bool(data.get("explicit"))
+        if url_shape:
+            # :music.pond contract: in the url shape ONLY
+            # override_tombstone bypasses a tombstone (tcpbot gates
+            # it at acl100); the legacy explicit flag does not, so a
+            # caller cannot revive a deleted track by accident.
+            explicit = override_tombstone
+        elif override_tombstone:
+            explicit = True
         if is_batch:
             # a batch is bulk by construction, even a one-entry
             # batch: it never bypasses tombstones, so explicit is
@@ -4433,15 +4740,25 @@ class Handler(BaseHTTPRequestHandler):
                                                   "tagging")}
             deleted = {(e.get("source"), e.get("origin_id")): dict(e)
                        for e in ledger if e.get("state") == "deleted"}
+            # single-track dedupe evidence (1.6.0), captured before
+            # planning so the response can name the distinct outcome
+            # (in_library vs already_queued vs tombstoned) instead of
+            # the legacy already/deleted collapse.
+            single = entries[0] if len(entries) == 1 and \
+                not is_batch and not playlist_url else None
+            track_before = _track_state_locked(
+                source, single["id"]) if single else {"state": None}
             to_queue, counts = _plan_enqueue(
                 entries, source, present_keys, active_keys, seed_ids,
                 deleted, explicit)
+            created = []
             for e in to_queue:
-                queue.append({
+                job = {
                     "job_id": "%s-%s" % (
                         int(time.time() * 1000),
                         hashlib.sha256(
-                            (source + e["id"]).encode()).hexdigest()[:8]),
+                            (source + str(e["id"])).encode()
+                        ).hexdigest()[:8]),
                     "source": source, "origin_id": e["id"],
                     "title": e.get("title", ""),
                     "origin_url": e.get("url", ""),
@@ -4459,7 +4776,18 @@ class Handler(BaseHTTPRequestHandler):
                     "status": "queued", "error": None, "attempt": 0,
                     "added_at": now_iso(), "finished_at": None,
                     "tag_source": None,
-                })
+                }
+                if origin:
+                    # requester attribution (1.6.0): persisted on
+                    # the job, so it rides into history when the
+                    # done job sweeps there. requester mirrors
+                    # origin for readers that name it that way.
+                    job["origin"] = origin
+                    job["requester"] = origin
+                queue.append(job)
+                created.append(job)
+            created_position = _queue_position_locked(
+                created[0]["job_id"]) if len(created) == 1 else None
         save_queue()
         # additive response fields (1.2.0): truncated /
         # skipped_present / skipped_deleted ride along on every
@@ -4468,6 +4796,54 @@ class Handler(BaseHTTPRequestHandler):
             # counts only, no status: status is the single-track
             # shape's field, and a batch answers like a playlist.
             return self._json(200, counts)
+        # distinct dedupe outcome (1.6.0) for single-track shapes.
+        if created:
+            dedupe = "queued"
+        elif track_before["state"] in ("in_library", "tombstoned"):
+            dedupe = track_before["state"]
+        elif track_before["state"] == "queued":
+            dedupe = "already_queued"
+        elif counts["skipped_deleted"]:
+            dedupe = "tombstoned"
+        else:
+            dedupe = "in_library"
+        detail = {"dedupe_status": dedupe, "source": source,
+                  "origin_id": single["id"] if single else None,
+                  "origin": origin, "position": None,
+                  "library_id": _library_id(source, single["id"])
+                  if single else None}
+        if created:
+            detail.update(id=created[0]["job_id"],
+                          job_id=created[0]["job_id"],
+                          position=created_position,
+                          title=created[0].get("title") or "")
+        elif dedupe == "already_queued":
+            job = track_before.get("job") or {}
+            detail.update(id=job.get("job_id"),
+                          job_id=job.get("job_id"),
+                          job_status=job.get("status"),
+                          position=track_before.get("position"),
+                          title=job.get("title") or "",
+                          origin=job.get("origin")
+                          or job.get("requester"))
+        elif dedupe == "in_library":
+            entry = track_before.get("library_entry") or {}
+            detail.update(id=detail["library_id"],
+                          title=entry.get("title") or
+                          (single.get("title") if single else ""),
+                          artist=entry.get("artist") or "")
+        elif dedupe == "tombstoned":
+            entry = track_before.get("ledger_entry") or {}
+            detail.update(id=detail["library_id"],
+                          title=entry.get("title") or
+                          (single.get("title") if single else ""),
+                          artist=entry.get("artist") or "",
+                          deleted_at=entry.get("deleted_at"))
+        if url_shape:
+            # the :music.pond contract: status IS the distinct
+            # dedupe outcome. counts ride along for uniformity.
+            return self._json(200, dict(counts, status=dedupe,
+                                        **detail))
         if counts["queued"] == 0:
             # "deleted" (new) vs "already" (unchanged): the track
             # was downloaded before and deliberately deleted, and
@@ -4475,12 +4851,17 @@ class Handler(BaseHTTPRequestHandler):
             # carries what the ui needs to flag it + offer the
             # redownload click.
             status = "deleted" if counts["skipped_deleted"] else "already"
-            return self._json(200, dict(counts, status=status))
-        return self._json(200, dict(counts, status="queued"))
+            return self._json(200, dict(counts, status=status,
+                                        **detail))
+        return self._json(200, dict(counts, status="queued", **detail))
 
     def _retry(self):
         data = self._body()
-        job_id = data.get("job_id")
+        # {id} is the :music.pond contract name (1.6.0); {job_id}
+        # is the legacy name. both work, id wins if both sent.
+        job_id = data.get("id") or data.get("job_id")
+        if not job_id:
+            return self._json(400, {"error": "missing id"})
         with state_lock:
             found = None
             for j in queue:
@@ -4493,7 +4874,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "only failed jobs can be retried"})
         set_job(job_id, status="queued", error=None, finished_at=None,
                 attempt=0)
-        self._json(200, {"ok": True})
+        with state_lock:
+            position = _queue_position_locked(job_id)
+        self._json(200, {"ok": True, "id": job_id, "job_id": job_id,
+                         "status": "queued", "position": position})
 
     def _entry_file(self, url):
         return entry_file_path(url)
@@ -4685,9 +5069,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _cancel(self):
         data = self._body()
-        job_id = data.get("job_id")
+        # {id} contract name (1.6.0), {job_id} legacy; see _retry.
+        job_id = data.get("id") or data.get("job_id")
         if not job_id:
-            return self._json(400, {"error": "missing job_id"})
+            return self._json(400, {"error": "missing id"})
         with state_lock:
             found = None
             for j in queue:
@@ -4703,13 +5088,17 @@ class Handler(BaseHTTPRequestHandler):
             with state_lock:
                 queue[:] = [j for j in queue if j["job_id"] != job_id]
             save_queue()
-            return self._json(200, {"ok": True, "status": "cancelled"})
+            return self._json(200, {"ok": True, "id": job_id,
+                                    "job_id": job_id,
+                                    "status": "cancelled"})
         if status in ("downloading", "tagging"):
             # a worker owns this job: flag it and let the worker
             # abandon it at the next phase check (it removes the job
             # and deletes any partial file). idempotent.
             set_job(job_id, cancelled=True)
-            return self._json(200, {"ok": True, "status": "cancelling"})
+            return self._json(200, {"ok": True, "id": job_id,
+                                    "job_id": job_id,
+                                    "status": "cancelling"})
         # anything else (done) cannot be cancelled.
         return self._json(400, {"error": "job already %s" % status})
 

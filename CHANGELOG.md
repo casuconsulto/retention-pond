@@ -1,5 +1,47 @@
 # changelog
 
+## 1.6.0 — 2026-12-17
+
+:music.pond v1 pond-side api gaps (oz build go dec 17, 2026
+00:12 cst; spec music-pond.md). additive only: legacy shapes,
+fields, and status values unchanged. pause/bump/delete/drain
+not in v1.
+
+- `GET /api/status`: queue counts gain `tagging` + `running`.
+  authed variant (session cookie or machine bearer) adds
+  `counts` (queued/running/failed/done/total),
+  `oldest_queued_at` + `oldest_queued_age_seconds`,
+  `delegates_online`, `delegates_walled` (walled/cooldown
+  only), `workers` + `worker_state`. public payload unchanged
+  in kind: no queue contents, titles, or requesters.
+- `GET /api/queue` + `/api/history`: items gain additive `id`,
+  `created_at`, `artist`, `origin`/`requester`, `position`
+  (1-based among queued in claim order, else null).
+- `GET /api/search`: results annotated `state:
+  in_library|queued|tombstoned|null` via ledger+queue lookup
+  on (source, origin_id), plus `position`/`library_id`/
+  `source`; limit now actually slices (was capped at 10);
+  unknown source 400s instead of silently searching youtube.
+- `POST /api/enqueue {url, origin}`: single track by url
+  (youtube/soundcloud/suno; playlist/set urls 400, they belong
+  to `playlist_url`; soundcloud resolves its numeric track id
+  via yt-dlp so dedupe matches search-queued jobs). distinct
+  statuses `queued|in_library|already_queued|tombstoned` with
+  `id`/`position`/`library_id`. tombstone bypass only via
+  `override_tombstone: true` in this shape (legacy `explicit`
+  does not count; tcpbot gates override at acl100). legacy
+  single shape keeps `queued|already|deleted` and gains
+  `dedupe_status` + `id`/`position` additively.
+- requester attribution: `origin` accepted on every enqueue
+  shape, persisted on the job (rides into history) and on the
+  library entry at completion, both master and delegate paths.
+- `POST /api/retry` + `/api/cancel`: `{id}` accepted alongside
+  legacy `{job_id}`; responses carry id + resulting status
+  (retry also position). machine-token auth verified end to
+  end on all of the above.
+- tests: tests/test_music_pond_api.py (9, red-first); version
+  asserts bumped in four suites.
+
 ## 1.5.5 — 2026-12-12
 
 yt-dlp proxy lever (delegate 1.4.0). oz decision dec 12: try
