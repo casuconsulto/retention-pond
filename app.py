@@ -3503,6 +3503,22 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
+        if path == "/.deploy-token":
+            # driver deploy proof (public nonce, grants nothing):
+            # token file written by deployment driver beside app.py
+            token_file = os.environ.get(
+                "DEPLOY_TOKEN_FILE", os.path.join(BASE, ".deploy-token"))
+            try:
+                with open(token_file, "rb") as f:
+                    body = f.read()
+            except OSError:
+                return self._json(404, {"error": "no deploy token"})
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self._reject_delegate_bearer(path):
             return
         if path == "/api/delegates":
