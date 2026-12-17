@@ -155,25 +155,15 @@ is observed live at `/.deploy-token` on the deployed surface.
 preview-first where a preview surface exists
 (`<label>.preview.casuconsulto.click`).
 
-honest gap, stated rather than papered over: this service has no
-entry in `~/workspace/deploy-budget/registry.json` yet — the
-registry's `retention-pond-page` slug is a vercel page
-(`retention-pond-page.vercel.app`, no source dir recorded), not this
-service, so there is no slug to hand the driver for the pond today.
-the bootstrap is a registry entry for the service as a
-service-channel project (systemd unit + caddy handling + env-file
-assembly in its manifest), plus a preview vhost if it gets a preview
-surface; until that lands, the driver cannot ship this repo and
-nobody should improvise a slug. what that manifest has to encode is
-the manual shape documented above: clone/pull the repo on the box,
-install the requirements into the venv, place `.env` and
-`cookies.txt` with tight permissions, copy `tunes-add.service` to
-`/etc/systemd/system/`, `systemctl daemon-reload`,
-`systemctl enable --now tunes-add`, and caddy in front per
-`caddy/tunes-add.caddyfile`. the bare-metal install above stays as
-the documented path for anyone running their own pond; it is the
-spec the manifest encodes, not oz's deploy procedure anymore. the
-pond has opinions about metadata; it can have a manifest too.
+slug is `retention-pond` (bootstrapped dec 17, 2026; the
+registry's `retention-pond-page` is a different vercel page):
+service channel, ec2 `/home/ubuntu/tunes-add`, unit
+`tunes-add`, caddy `add.casuconsulto.click` -> :8471, token
+served at `/.deploy-token`. state jsons, `cookies.txt` and
+`.env` are box data, never in sync sets; the manifest carries
+no env assembly on purpose, so deploys leave the live `.env`
+untouched. the bare-metal install above stays as the documented
+path for anyone running their own pond.
 
 ## the operator's checklist (the honest part)
 
