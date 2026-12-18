@@ -622,6 +622,23 @@ def _track_state_locked(source, origin_id):
     return {"state": None}
 
 
+def _annotate_results(out, source):
+    """Stamp search/channel result dicts with where each track
+    already stands (1.6.0 annotation, shared by /api/search and
+    /api/yt/channel in 1.7.0): state in_library|queued|
+    tombstoned|null via ledger+queue lookup on (source, origin_id),
+    plus queue position / library_id where they apply."""
+    with state_lock:
+        for item in out:
+            track = _track_state_locked(source, item["id"])
+            item["state"] = track["state"]
+            item["position"] = track.get("position")
+            item["library_id"] = (
+                _library_id(source, item["id"])
+                if track["state"] in ("in_library", "tombstoned")
+                and item["id"] else None)
+
+
 def _job_view(job, position=None):
     """Queue/history item for the wire: the legacy job dict plus
     additive aliases the tcpbot contract names (id, created_at,
@@ -712,6 +729,123 @@ def _parse_track_url(url):
     return (None, None, None,
             "unsupported url: youtube, soundcloud and suno track "
             "urls only")
+
+
+# ------------------------------------------------- :yt channel (1.7.0)
+# pond-side slice for the tcpbot :yt commands (oz asked for the :yt
+# interface dec 18, 2026; this endpoint shape is tacitus's design).
+# GET /api/yt/channel?channel=<@handle|UC-id|channel-url|bare name>
+# resolves to the channel's /videos tab and pages it flat, annotated
+# like /api/search. the input is validated strictly BEFORE yt-dlp
+# runs -- youtube.com hosts only, handle/id charset -- because the
+# resolved url is fetched server-side with the pond's cookies: an
+# arbitrary-url fetch here would be an ssrf with credentials.
+_YT_HANDLE_RE = re.compile(r"^@[A-Za-z0-9._-]{3,30}$")
+_YT_CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+_YT_SLUG_RE = re.compile(r"^[\w.-]{1,100}$")
+_YT_HOSTS = ("youtube.com", "www.youtube.com", "m.youtube.com",
+             "music.youtube.com")
+# channel-filter search (sp=EgIQAg== is youtube's "type: channel"
+# filter): bare-name resolution reads this results page flat and
+# takes the first channel entry.
+_YT_CHANNEL_SEARCH = ("https://www.youtube.com/results"
+                      "?search_query=%s&sp=EgIQAg%%3D%%3D")
+
+
+def _resolve_yt_channel_input(raw):
+    """Classify a /api/yt/channel channel= value. Returns
+    (kind, videos_url, hints, error): kind 'direct' with the
+    normalized /videos url, or kind 'search' with videos_url None
+    and hints['name'] the bare name to channel-search. hints carry
+    whatever identity the input itself proved (handle/id/url/name)
+    for the response's channel block. error is a 400 message; the
+    caller must not fetch anything when it is set."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None, None, {}, "missing channel"
+    raw = raw.strip()
+    if len(raw) > 200 or re.search(r"[\x00-\x1f\x7f]", raw):
+        return None, None, {}, "invalid channel"
+    if _YT_HANDLE_RE.match(raw):
+        base = "https://www.youtube.com/" + raw
+        return "direct", base + "/videos", \
+            {"handle": raw, "url": base}, None
+    if raw.startswith("@"):
+        return None, None, {}, "invalid youtube handle %r" % raw
+    if _YT_CHANNEL_ID_RE.match(raw):
+        base = "https://www.youtube.com/channel/" + raw
+        return "direct", base + "/videos", \
+            {"id": raw, "url": base}, None
+    # url-ish: a scheme, a protocol-relative //, or host/path where
+    # the host part looks like a domain. a bare name may contain a
+    # slash (AC/DC) -- it only becomes a url when a domain leads.
+    urlish = "://" in raw or raw.startswith("//") or \
+        re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", raw) or \
+        re.match(r"^[\w-]+(\.[\w-]+)+(/|$)", raw)
+    if not urlish:
+        if re.match(r"^UC[\w-]{18,}$", raw):
+            # id-shaped but not a valid channel id: a typo'd id,
+            # not a channel name worth searching for
+            return None, None, {}, \
+                "invalid youtube channel id %r" % raw
+        return "search", None, {"name": raw}, None
+    url = raw if "://" in raw else "https://" + raw.lstrip("/")
+    try:
+        p = urllib.parse.urlparse(url)
+        port = p.port
+    except Exception:
+        return None, None, {}, "not a youtube channel url"
+    host = (p.hostname or "").lower()
+    if p.scheme not in ("http", "https") or host not in _YT_HOSTS \
+            or p.username or p.password or port:
+        return None, None, {}, \
+            "not a youtube channel url (youtube.com hosts only)"
+    parts = [urllib.parse.unquote(x) for x in (p.path or "").split("/")
+             if x]
+    hints = {}
+    if parts and _YT_HANDLE_RE.match(parts[0]):
+        base = "https://www.youtube.com/" + parts[0]
+        hints = {"handle": parts[0], "url": base}
+    elif len(parts) >= 2 and parts[0] == "channel" \
+            and _YT_CHANNEL_ID_RE.match(parts[1]):
+        base = "https://www.youtube.com/channel/" + parts[1]
+        hints = {"id": parts[1], "url": base}
+    elif len(parts) >= 2 and parts[0] in ("c", "user") \
+            and _YT_SLUG_RE.match(parts[1]):
+        base = "https://www.youtube.com/%s/%s" % (parts[0], parts[1])
+        hints = {"url": base}
+    else:
+        return None, None, {}, \
+            "not a youtube channel url (/@handle, /channel/UC..., " \
+            "/c/name, /user/name)"
+    # any tab (/streams, /about, ...) normalizes to /videos; query
+    # and fragment are dropped, never forwarded to the fetch
+    return "direct", base + "/videos", hints, None
+
+
+def _pick_yt_channel_entry(results):
+    """First channel entry in channel-filter search results, as
+    (videos_url, hints), or (None, {}). flat search entries for a
+    channel are _type url / ie_key YoutubeTab pointing at the
+    channel url; video entries point at /watch and fail the channel
+    resolver, so they are skipped by construction."""
+    for r in results:
+        url = r.get("url") or r.get("webpage_url") or ""
+        kind, videos_url, hints, error = \
+            _resolve_yt_channel_input(url)
+        if error or kind != "direct":
+            continue
+        ie_key = r.get("ie_key") or ""
+        if r.get("_type") != "url" and "Tab" not in ie_key \
+                and "Channel" not in ie_key \
+                and not str(r.get("id") or "").startswith("UC"):
+            continue
+        hints = dict(hints)
+        hints["name"] = r.get("title") or r.get("channel") \
+            or hints.get("name")
+        if _YT_CHANNEL_ID_RE.match(str(r.get("id") or "")):
+            hints.setdefault("id", r["id"])
+        return videos_url, hints
+    return None, {}
 
 
 # ---------------------------------------------------------------- helpers
@@ -855,6 +989,12 @@ def yt_dlp_json(args, timeout=120):
     # warnings stay on (stderr; stdout is the json): they name the
     # cause when youtube walls the box, the error line alone doesn't.
     cmd = [YTDLP, "--dump-json", "--no-download"] + YTDLP_FLAGS + args
+    # 429 backoff base (1.7.0): env lever so tests can zero the
+    # sleep; production default unchanged at 5s doubling.
+    try:
+        backoff = max(0.0, float(ENV.get("POND_YTDLP_429_BACKOFF", "5")))
+    except ValueError:
+        backoff = 5.0
     p = None
     for attempt in range(3):
         p = run(cmd, timeout=timeout)
@@ -862,7 +1002,7 @@ def yt_dlp_json(args, timeout=120):
         if p.returncode == 0 or ("429" not in err and
                                  "too many requests" not in err):
             break
-        wait = 5.0 * (2 ** attempt)
+        wait = backoff * (2 ** attempt)
         print("rate-limit: yt-dlp 429, sleeping %.1fs (attempt %d/3)"
               % (wait, attempt + 1), flush=True)
         time.sleep(wait)
@@ -3544,6 +3684,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             return self._search(qs)
+        if path == "/api/yt/channel":
+            if not self._require_auth():
+                return
+            return self._yt_channel(qs)
         if path == "/api/queue":
             if not self._require_auth():
                 return
@@ -4553,23 +4697,114 @@ class Handler(BaseHTTPRequestHandler):
                 "title": r.get("title"),
                 "uploader": r.get("uploader") or r.get("channel"),
                 "duration": r.get("duration"),
+                # additive (1.7.0, :yt): view count + owning channel
+                # id, null when the flat entry doesn't carry them
+                "view_count": r.get("view_count"),
+                "channel_id": r.get("channel_id"),
                 "thumbnail": thumb,
                 "url": r.get("webpage_url"),
                 "source": source,
             })
-        # annotation (1.6.0): where each result already stands, via
-        # ledger+queue lookup on (source, origin_id), so a caller
-        # can mark [in library]/[queued]/[tombstoned] before add.
-        with state_lock:
-            for item in out:
-                track = _track_state_locked(source, item["id"])
-                item["state"] = track["state"]
-                item["position"] = track.get("position")
-                item["library_id"] = (
-                    _library_id(source, item["id"])
-                    if track["state"] in ("in_library", "tombstoned")
-                    and item["id"] else None)
+        _annotate_results(out, source)
         self._json(200, out)
+
+    def _yt_channel(self, qs):
+        """GET /api/yt/channel (1.7.0): a channel's videos, paged
+        and annotated like search results, for tcpbot :yt. channel=
+        takes an @handle, a UC channel id, a youtube channel url
+        (any tab; normalized to /videos), or a bare name resolved
+        through youtube's channel-filter search (first channel
+        entry; none is a 404). limit defaults 10 (cap 50), offset
+        cap 1000 -- deeper than search's 190 because a channel tab
+        is a real playlist, not a search page. answers
+        {channel: {name, id, url, handle}, results: [...]} with
+        handle/id null when the fetch didn't prove them."""
+        raw = (qs.get("channel") or [""])[0]
+        try:
+            offset = max(0, int((qs.get("offset") or ["0"])[0]))
+        except ValueError:
+            offset = 0
+        try:
+            limit = min(50, max(1, int((qs.get("limit") or ["10"])[0])))
+        except ValueError:
+            limit = 10
+        offset = min(offset, 1000)
+        kind, videos_url, hints, error = \
+            _resolve_yt_channel_input(raw)
+        if error:
+            return self._json(400, {"error": error})
+        if kind == "search":
+            search_url = _YT_CHANNEL_SEARCH % \
+                urllib.parse.quote_plus(hints["name"])
+            try:
+                found, p = yt_dlp_json(
+                    ["--flat-playlist", search_url], timeout=40)
+            except subprocess.TimeoutExpired:
+                return self._json(504,
+                                  {"error": "channel search timed out"})
+            if p.returncode != 0 and not found:
+                err = (p.stderr or "").lower()
+                if "429" in err or "too many requests" in err:
+                    return self._json(429, {"error":
+                        "youtube rate-limited, retry in a bit"})
+                return self._json(502,
+                                  {"error": "channel search failed"})
+            videos_url, hints = _pick_yt_channel_entry(found)
+            if not videos_url:
+                return self._json(404, {"error":
+                    "no channel found for %r" % raw.strip()})
+        args = ["--flat-playlist",
+                "--playlist-items",
+                "%d-%d" % (offset + 1, offset + limit),
+                videos_url]
+        try:
+            results, p = yt_dlp_json(args, timeout=40)
+        except subprocess.TimeoutExpired:
+            return self._json(504, {"error": "channel lookup timed out"})
+        if p.returncode != 0 and not results:
+            err = (p.stderr or "").lower()
+            if "429" in err or "too many requests" in err:
+                return self._json(429, {"error":
+                    "youtube rate-limited, retry in a bit"})
+            return self._json(502, {"error": "channel lookup failed"})
+        out = []
+        for r in results[:limit]:
+            thumb = r.get("thumbnail")
+            if not thumb:
+                thumbs = r.get("thumbnails") or []
+                if thumbs:
+                    thumb = thumbs[-1].get("url")
+            vid = str(r.get("id")) if r.get("id") is not None else None
+            out.append({
+                "id": vid,
+                "title": r.get("title"),
+                "uploader": r.get("uploader") or r.get("channel"),
+                "duration": r.get("duration"),
+                "view_count": r.get("view_count"),
+                "channel_id": r.get("channel_id"),
+                "thumbnail": thumb,
+                "url": r.get("webpage_url") or (
+                    "https://www.youtube.com/watch?v=" + vid
+                    if vid else None),
+                "source": "youtube",
+            })
+        _annotate_results(out, "youtube")
+        first = results[0] if results else {}
+        channel_id = first.get("channel_id") or hints.get("id")
+        if not _YT_CHANNEL_ID_RE.match(str(channel_id or "")):
+            channel_id = None
+        handle = first.get("uploader_id")
+        if not _YT_HANDLE_RE.match(str(handle or "")):
+            handle = hints.get("handle")
+        channel = {
+            "name": first.get("channel") or first.get("uploader")
+                    or hints.get("name") or handle,
+            "id": channel_id,
+            "url": ("https://www.youtube.com/channel/" + channel_id
+                    if channel_id else hints.get("url")),
+            "handle": handle,
+        }
+        self._json(200, {"channel": channel, "results": out})
 
     def _enqueue(self):
         data = self._body()
