@@ -1,5 +1,41 @@
 # changelog
 
+## 1.7.0 — 2026-12-18
+
+pond-side slice for the tcpbot :yt commands. provenance: oz asked
+for the :yt interface (dec 18, 2026); the endpoint shape below is
+tacitus's design. additive only.
+
+- `GET /api/yt/channel?channel=…&limit=…&offset=…`: authed same as
+  `/api/search` (session cookie or machine bearer). `channel`
+  takes an `@handle`, a `UC…` channel id, a youtube channel url
+  (`/@`, `/channel/`, `/c/`, `/user/`, any tab — normalized to the
+  `/videos` tab, query dropped), or a bare name, resolved through
+  youtube's channel-filter search
+  (`results?search_query=NAME&sp=EgIQAg%3D%3D`, flat) taking the
+  first channel entry; no channel entry is a 404. videos are
+  fetched flat-playlist with `--playlist-items offset+1..offset+limit`
+  (limit default 10, cap 50; offset cap 1000), timeout 40, 429
+  surfaced as 429 like `_search`. answers
+  `{channel: {name, id, url, handle}, results: [{id, title,
+  uploader, duration, view_count, channel_id, thumbnail, url,
+  source: "youtube", state, position, library_id}]}` — annotation
+  identical to search; `id`/`handle` null when unproven.
+- ssrf guard: input validated strictly before yt-dlp runs —
+  youtube.com hosts only (www/m/music), no userinfo/port, handle
+  `@[A-Za-z0-9._-]{3,30}`, channel id `UC[\w-]{22}`, non-channel
+  youtube urls (watch/playlist) 400. the fetch carries the pond's
+  youtube cookies, so arbitrary-url fetch would be credentialed
+  ssrf; rejected input never reaches yt-dlp (test-asserted).
+- `GET /api/search`: results gain additive `view_count` +
+  `channel_id` (null when the flat entry lacks them).
+- `POND_YTDLP_429_BACKOFF` env lever (seconds, default 5): base of
+  yt-dlp's 429 retry backoff; tests zero it.
+- tests: tests/test_yt_channel.py (8, red-first) — handle/id/url/
+  bare-name resolution, ssrf rejects, 429, annotation,
+  limit/offset, search additive fields. version asserts bumped in
+  four suites.
+
 ## 1.6.0 — 2026-12-17
 
 :music.pond v1 pond-side api gaps (oz build go dec 17, 2026

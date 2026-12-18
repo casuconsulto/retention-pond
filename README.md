@@ -10,7 +10,7 @@ per instance, operated by staff, not by end users. a pond, technically.
 things go in, tagged mp3s come out, and occasionally youtube stands on
 the bank throwing 403s at the water.
 
-this is v1.6.0. it descends from tunes-add 1.1.2, the service that powers
+this is v1.7.0. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -242,7 +242,8 @@ the bank out from under a client.
 | `GET /api/library.json` | public | completed downloads, oldest first |
 | `GET /api/login` | public | returns a message; the real login is the post below |
 | `POST /api/login` | passcode in body | sha-256 compare; sets the session cookie on success |
-| `GET /api/search?q=…&source=youtube\|soundcloud\|suno&offset=…&limit=…` | passcode session or machine bearer | search results (`id/title/uploader/duration/url/source`), paged (offset cap 190, limit ≤20), each annotated `state: in_library\|queued\|tombstoned\|null` + `position`/`library_id` (1.6.0). suno returns 501 — suno search is auth-gated, url paste is the supported route; unknown source 400s, no silent youtube fallback |
+| `GET /api/search?q=…&source=youtube\|soundcloud\|suno&offset=…&limit=…` | passcode session or machine bearer | search results (`id/title/uploader/duration/url/source`, plus additive `view_count`/`channel_id` since 1.7.0), paged (offset cap 190, limit ≤20), each annotated `state: in_library\|queued\|tombstoned\|null` + `position`/`library_id` (1.6.0). suno returns 501 — suno search is auth-gated, url paste is the supported route; unknown source 400s, no silent youtube fallback |
+| `GET /api/yt/channel?channel=…&offset=…&limit=…` | passcode session or machine bearer | a youtube channel's videos for tcpbot :yt (1.7.0): `channel` is an `@handle`, a `UC…` channel id, a youtube channel url (`/@`, `/channel/`, `/c/`, `/user/`, any tab, normalized to `/videos`), or a bare name resolved via youtube's channel-filter search (first channel entry, none → 404). strict input validation (youtube.com hosts only, handle/id charset) before any fetch — no arbitrary-url fetch. paged flat with `--playlist-items` (limit default 10 cap 50, offset cap 1000); answers `{channel: {name, id, url, handle}, results: [...]}` with results shaped + annotated like search. 429 surfaces as 429 |
 | `GET /api/queue` | passcode session or machine bearer | all jobs, newest first, with status + errors; items also carry additive `id`/`created_at`/`artist`/`origin`/`requester`/`position` (1-based among queued in claim order, else null) alongside the legacy keys (1.6.0); reading it sweeps done jobs older than 1 hour into the download history (see below) |
 | `GET /api/history` | passcode session | download history: done jobs that left the active queue, newest first, capped at the last 100 |
 | `POST /api/clear-done` | passcode session | moves ALL done jobs from the active queue to history immediately, regardless of age; returns `{"ok": true, "moved": N}` |
@@ -661,7 +662,7 @@ a library entry — the pond's permanent record of a track: `id`
 `GET /api/status` answers:
 
 ```json
-{"version": "1.6.0", "max_workers": 3,
+{"version": "1.7.0", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "tagging": 0, "running": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},
