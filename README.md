@@ -10,7 +10,7 @@ per instance, operated by staff, not by end users. a pond, technically.
 things go in, tagged mp3s come out, and occasionally youtube stands on
 the bank throwing 403s at the water.
 
-this is v1.7.0. it descends from tunes-add 1.1.2, the service that powers
+this is v1.7.1. it descends from tunes-add 1.1.2, the service that powers
 the `/add` page of the tunes player — it started as a verbatim copy
 of that live service, plus the packaging (requirements, systemd unit,
 caddy snippet) it never had, and has grown additively since (delete,
@@ -662,7 +662,7 @@ a library entry — the pond's permanent record of a track: `id`
 `GET /api/status` answers:
 
 ```json
-{"version": "1.7.0", "max_workers": 3,
+{"version": "1.7.1", "max_workers": 3,
  "disk": {"total_bytes": 0, "free_bytes": 0, "used_bytes": 0, "music_audio_bytes": 0},
  "queue": {"queued": 0, "downloading": 0, "tagging": 0, "running": 0, "done": 0, "failed": 0},
  "youtube_wall": {"open": false, "cooldown_until": null, "wall_streak": 0},

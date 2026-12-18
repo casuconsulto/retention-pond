@@ -17,12 +17,13 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -670,6 +671,83 @@ _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 _SUNO_ID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
     re.IGNORECASE)
+# suno share links (oz, dec 18 2026): the share button hands out
+# suno.com/s/<code>, which redirects to the canonical
+# /song/<uuid> (or playlist/album). the code carries no clip id,
+# so enqueue resolves it server-side before classification.
+_SUNO_HOSTS = ("suno.com", "www.suno.com")
+_SUNO_SHARE_RE = re.compile(r"^/s/([A-Za-z0-9]{6,32})/?$")
+_SUNO_CANONICAL_RE = re.compile(
+    r"^/(song|playlist|album)/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+    r"[0-9a-f]{4}-[0-9a-f]{12})/?$", re.IGNORECASE)
+
+
+def _suno_share_code(url):
+    """The share code of a suno.com/s/<code> url, else None.
+    Strict host/scheme/userinfo/port: the resolved url is fetched
+    server-side, so anything looser is an ssrf invitation."""
+    if not isinstance(url, str):
+        return None
+    try:
+        p = urllib.parse.urlparse(url.strip())
+        port = p.port
+    except Exception:
+        return None
+    if p.scheme not in ("http", "https") or \
+            (p.hostname or "").lower() not in _SUNO_HOSTS or \
+            p.username or p.password or port:
+        return None
+    m = _SUNO_SHARE_RE.match(p.path or "")
+    return m.group(1) if m else None
+
+
+class _SunoShareRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow share-link redirects only while they stay on suno
+    hosts; a hop anywhere else is refused, never fetched."""
+    max_redirections = 5
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        p = urllib.parse.urlparse(newurl)
+        if p.scheme not in ("http", "https") or \
+                (p.hostname or "").lower() not in _SUNO_HOSTS:
+            raise urllib.error.HTTPError(
+                newurl, code, "suno share link left suno.com",
+                headers, fp)
+        return super().redirect_request(
+            req, fp, code, msg, headers, newurl)
+
+
+def _resolve_suno_share_url(url, opener=None):
+    """Resolve a suno.com/s/<code> share link to its canonical
+    song/playlist/album url. Returns (canonical_url, error,
+    status): error/status None on success; 400 when the link does
+    not land on a song/playlist/album, 502 when suno cannot be
+    reached. Non-share urls return (url, None, None) untouched."""
+    code = _suno_share_code(url)
+    if not code:
+        return url, None, None
+    req = urllib.request.Request(
+        "https://suno.com/s/" + code,
+        headers={"User-Agent": SUNO_UA})
+    open_url = opener.open if opener is not None else \
+        urllib.request.build_opener(_SunoShareRedirects()).open
+    try:
+        with open_url(req, timeout=15) as r:
+            final = r.geturl()
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 404, 410):
+            return None, "suno share link not found", 400
+        return None, "suno share link lookup failed", 502
+    except Exception:
+        return None, "suno share link lookup failed", 502
+    p = urllib.parse.urlparse(final or "")
+    m = _SUNO_CANONICAL_RE.match(p.path or "")
+    if (p.hostname or "").lower() not in _SUNO_HOSTS or not m:
+        return None, ("suno share link did not resolve to a song, "
+                      "playlist or album"), 400
+    return ("https://suno.com/%s/%s" % (m.group(1).lower(),
+                                        m.group(2).lower()),
+            None, None)
 
 
 def _parse_track_url(url):
@@ -4834,7 +4912,47 @@ class Handler(BaseHTTPRequestHandler):
         if origin_error:
             return self._json(400, {"error": origin_error})
         override_tombstone = bool(data.get("override_tombstone"))
-        url_shape = bool(data.get("url")) and not origin_id and \
+        # suno share links (suno.com/s/<code>) resolve to their
+        # canonical song/playlist/album url first, whichever field
+        # they arrived in (the /add paste box sends playlist_url,
+        # :music.pond sends url). a share link that lands on a
+        # playlist/album in the single-track url field becomes a
+        # playlist_url submission, same as pasting it in the box.
+        track_url = data.get("url")
+        if playlist_url:
+            playlist_url, share_error, share_status = \
+                _resolve_suno_share_url(playlist_url)
+            if share_error:
+                return self._json(share_status,
+                                  {"error": share_error})
+        if track_url and not origin_id and not playlist_url and \
+                "entries" not in data:
+            resolved, share_error, share_status = \
+                _resolve_suno_share_url(track_url)
+            if share_error:
+                return self._json(share_status,
+                                  {"error": share_error})
+            if resolved != track_url and \
+                    re.match(r"https://suno\.com/(?:playlist|album)/",
+                             resolved):
+                playlist_url = resolved
+                track_url = None
+            else:
+                track_url = resolved
+        if origin_id and _suno_share_code(origin_url):
+            origin_url, share_error, share_status = \
+                _resolve_suno_share_url(origin_url)
+            if share_error:
+                return self._json(share_status,
+                                  {"error": share_error})
+        if origin_id and _suno_share_code(origin_id):
+            origin_url, share_error, share_status = \
+                _resolve_suno_share_url(origin_id)
+            if share_error:
+                return self._json(share_status,
+                                  {"error": share_error})
+            source = "suno"
+        url_shape = bool(track_url) and not origin_id and \
             not playlist_url and "entries" not in data
         # batch enqueue (1.3.0): {source, entries: [{id, title,
         # url}]} -- the caller already knows the tracks, so there
@@ -4866,7 +4984,7 @@ class Handler(BaseHTTPRequestHandler):
             pass  # entries already validated above; no lookup
         elif url_shape:
             source, track_id, canonical_url, url_error = \
-                _parse_track_url(data.get("url"))
+                _parse_track_url(track_url)
             if url_error:
                 return self._json(400, {"error": url_error})
             resolved_title = title if isinstance(title, str) else ""

@@ -1,5 +1,24 @@
 # changelog
 
+## 1.7.1 — 2026-12-18
+
+- suno share links resolve at enqueue: `suno.com/s/<code>` (the
+  share button's shape, oz dec 18 2026 — it 400'd "not a suno
+  song, playlist or album URL") is followed server-side to its
+  canonical `/song/<uuid>` / playlist / album url before
+  classification, in every field it can arrive in (`playlist_url`
+  paste box, `{url}` single-track, id/url single). redirects are
+  followed only while they stay on suno hosts (strict
+  host/scheme/userinfo/port validation first — the fetch is
+  server-side, so looser is ssrf); a dead link is a named 400,
+  suno unreachable a 502, nothing queued either way. a share
+  link landing on a playlist/album in the single-track field
+  becomes a playlist submission.
+- tests: tests/test_suno_share.py (9) — strict code validation,
+  song/playlist resolution, dead/unreachable/elsewhere errors,
+  enqueue through paste-box and url shapes. version asserts
+  bumped in five suites.
+
 ## 1.7.0 — 2026-12-18
 
 pond-side slice for the tcpbot :yt commands. provenance: oz asked
