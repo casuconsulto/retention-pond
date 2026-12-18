@@ -102,6 +102,13 @@ if os.path.exists(_env_path):
             ENV[k.strip()] = v.strip()
 
 PASSCODE_SHA256 = ENV.get("PASSCODE_SHA256", "")
+# passkey login trade (dec 17, 2026): the /add page mints an oz
+# token via the player api passkey ceremony, then trades it here
+# for the pond session cookie; validity is checked server-side
+# against the player api, never trusted from the client.
+PLAYER_API_URL = ENV.get(
+    "PLAYER_API_URL", "https://api.casuconsulto.click/player"
+).rstrip("/")
 SESSION_SECRET = ENV.get("SESSION_SECRET", "unset")
 ACOUSTID_KEY = ENV.get("ACOUSTID_KEY", "")
 # Machine bearer for casu-mcp (Dec 11, 2026): lets the shared MCP
@@ -4451,15 +4458,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def _login(self):
         data = self._body()
-        pw = data.get("passcode", "")
-        digest = hashlib.sha256(pw.encode()).hexdigest()
-        if not PASSCODE_SHA256 or not hmac.compare_digest(digest, PASSCODE_SHA256):
-            return self._json(401, {"error": "bad passcode"})
+        if data.get("oztoken"):
+            if not self._validate_oztoken(data["oztoken"]):
+                return self._json(401, {"error": "bad oz token"})
+        else:
+            pw = data.get("passcode", "")
+            digest = hashlib.sha256(pw.encode()).hexdigest()
+            if not PASSCODE_SHA256 or not hmac.compare_digest(digest, PASSCODE_SHA256):
+                return self._json(401, {"error": "bad passcode"})
         headers = {
             "Set-Cookie": "%s=%s; HttpOnly; Secure; SameSite=None; Path=/; "
                           "Max-Age=%d" % (COOKIE_NAME, session_token(), 30 * 86400)
         }
         self._json(200, {"ok": True}, extra_headers=headers)
+
+    def _validate_oztoken(self, token):
+        # ask the player api; any failure = not authed (the
+        # passcode path stays available either way).
+        if not isinstance(token, str) or not token:
+            return False
+        try:
+            req = urllib.request.Request(
+                PLAYER_API_URL + "/auth/validate",
+                data=json.dumps({"oztoken": token}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST")
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status == 200
+        except Exception:
+            return False
 
     def _search(self, qs):
         q = (qs.get("q") or [""])[0].strip()

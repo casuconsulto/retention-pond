@@ -40,12 +40,39 @@ class LoginCookieTest(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="retention-pond-test-")
         shutil.copy(os.path.join(REPO, "app.py"),
                     os.path.join(cls.tmp, "app.py"))
+        # stub player api for the oztoken trade: only the
+        # invented test token validates.
+        import http.server
+        import threading
+
+        class Stub(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(
+                    int(self.headers.get("Content-Length", 0))))
+                ok = (self.path == "/player/auth/validate" and
+                      body.get("oztoken") == "test-oz-token")
+                self.send_response(200 if ok else 401)
+                self.send_header("Content-Type",
+                                 "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}' if ok
+                                 else b'{"ok": false}')
+
+            def log_message(self, *a):
+                pass
+
+        cls.stub = http.server.HTTPServer(
+            ("127.0.0.1", 0), Stub)
+        threading.Thread(
+            target=cls.stub.serve_forever, daemon=True).start()
         env = {
             "PASSCODE_SHA256":
                 hashlib.sha256(TEST_PASSCODE.encode()).hexdigest(),
             "SESSION_SECRET": "test-session-secret-only-for-tests",
             "PORT": str(_free_port()),
             "AUDIO_ROOT": os.path.join(cls.tmp, "audio"),
+            "PLAYER_API_URL": "http://127.0.0.1:%d/player"
+                              % cls.stub.server_address[1],
         }
         with open(os.path.join(cls.tmp, ".env"), "w") as f:
             for k, v in env.items():
@@ -105,6 +132,19 @@ class LoginCookieTest(unittest.TestCase):
     def test_wrong_passcode_gets_no_cookie(self):
         status, headers, _ = self._post(
             "/api/login", {"passcode": "wrong"})
+        self.assertEqual(status, 401)
+        self.assertNotIn("Set-Cookie", headers)
+
+    def test_oztoken_trade_sets_cookie(self):
+        status, headers, _ = self._post(
+            "/api/login", {"oztoken": "test-oz-token"})
+        self.assertEqual(status, 200)
+        self.assertIn("tunes-add-session=",
+                      headers.get("Set-Cookie", ""))
+
+    def test_bad_oztoken_gets_no_cookie(self):
+        status, headers, _ = self._post(
+            "/api/login", {"oztoken": "nope"})
         self.assertEqual(status, 401)
         self.assertNotIn("Set-Cookie", headers)
 

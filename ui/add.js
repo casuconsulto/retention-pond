@@ -249,6 +249,36 @@
     });
   });
 
+  // passkey alternative (dec 17, 2026): mint an oz token via the
+  // player api ceremony (assets/passkey.js on the tunes origin),
+  // trade it for the pond session cookie. passcode form above
+  // stays as the fallback.
+  var passkeyBtn = document.getElementById('add-passkey-login');
+  if (passkeyBtn) passkeyBtn.addEventListener('click', function () {
+    if (!window.__playerPasskey) {
+      if (passErr) { passErr.textContent = 'passkey unavailable here — use the passcode.'; passErr.hidden = false; }
+      return;
+    }
+    passkeyBtn.disabled = true;
+    window.__playerPasskey.login().then(function (out) {
+      return svc('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ oztoken: out.token }),
+      });
+    }).then(function (r) {
+      passkeyBtn.disabled = false;
+      if (!r.ok) throw new Error('login failed');
+      showMain();
+    }).catch(function (e) {
+      passkeyBtn.disabled = false;
+      if (passErr) {
+        passErr.textContent = (e && e.message) || 'passkey login failed — the passcode still works.';
+        passErr.hidden = false;
+      }
+    });
+  });
+
   // ---- omni-box ---------------------------------------------------------
   // one input, one button. the input decides: a pasted url (or a bare
   // suno clip id) is queued as a download — the service sorts out the

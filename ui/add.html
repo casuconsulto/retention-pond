@@ -42,6 +42,7 @@
 <div id="add-pass" hidden>
 <p>this page is gated — the download endpoint runs code on the audio box. enter the passcode once; it stays logged in on this device.</p>
 <form id="add-login-form" class="login-form" method="post" action="/api/player/auth"><input type="text" name="username" autocomplete="username" value="oz" class="visually-hidden" aria-hidden="true" tabindex="-1" /><label for="add-passcode">passcode</label><input id="add-passcode" name="password" type="password" placeholder="passcode" aria-label="passcode" autocomplete="current-password" /> <button id="add-login" type="submit">unlock</button></form>
+<p><button id="add-passkey-login" type="button">log in with passkey</button></p>
 <p class="sub" id="add-pass-err" hidden>wrong passcode.</p>
 </div>
 <div id="add-main" hidden>
