@@ -1,5 +1,27 @@
 # changelog
 
+## 1.8.0 — 2026-12-20
+
+- library pubsub (oz dec 20 2026: no polling library.json; the
+  cloudzy player ssr re-fetched the whole 1.09MB library on a 60s
+  ttl, ~60GB/mo of ec2 egress pre-compression). caps shape:
+  `GET /api/library/snapshot` syncs once
+  `{epoch, version, ttl_seconds, entries}`, client caches, then
+  `GET /api/library/events?epoch=&since=` (sse, Last-Event-ID
+  `epoch:version` also honored) replays retained deltas and
+  streams live ones. every library mutation publishes one
+  versioned delta batch `{epoch, version, changes:[upsert/delete]}`
+  -- diffed centrally in save_library so download, delegate
+  complete, tag edit, retag, and delete all publish. epoch change,
+  version gap (512-event window), ahead-of-server, or ttl expiry
+  => `event: resync`, client snapshot-syncs again. heartbeat
+  comment every 25s (POND_SSE_HEARTBEAT).
+- `/api/library.json` keeps its legacy array shape, gains
+  ETag `epoch:version` + If-None-Match 304 and
+  X-Library-Epoch/Version headers; polling it is deprecated.
+- tests: tests/test_library_pubsub.py (6). version asserts bumped
+  in five suites.
+
 ## 1.7.1 — 2026-12-18
 
 - suno share links resolve at enqueue: `suno.com/s/<code>` (the

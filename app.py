@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -188,7 +188,7 @@ if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
-MB_UA = "retention-pond/1.7.0 (https://tunes.casuconsulto.click; oz)"
+MB_UA = "retention-pond/1.8.0 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
 state_lock = threading.Lock()
@@ -200,6 +200,20 @@ ledger = []         # download ledger: one entry per track ever
 delegates = []      # delegate records (1.4.0): token hashes, wall
                     # state per source, last-seen. delegate-zero
                     # (the master's own workers) is one of them.
+# library pubsub (1.8.0, oz dec 20 2026: no polling library.json).
+# caps shape: client syncs a snapshot once, caches it, then applies
+# versioned deltas published over sse. epoch identifies this boot;
+# version increments once per published change batch. a client whose
+# epoch differs, whose version fell behind the retained event window,
+# or whose cache ttl expired resyncs from the snapshot -- never polls.
+LIBRARY_EPOCH = secrets.token_hex(8)
+LIBRARY_SNAPSHOT_TTL = 86400
+LIBRARY_EVENT_WINDOW = 512
+LIBRARY_SSE_HEARTBEAT = float(ENV.get("POND_SSE_HEARTBEAT", "25"))
+_lib_version = 0
+_lib_events = []          # [{version, changes:[{op,id,entry?}]}]
+_lib_published = {}       # id -> canonical json of last published entry
+_lib_cond = threading.Condition()
 _mb_lock = threading.Lock()
 _mb_last = 0.0
 _host_lock = threading.Lock()
@@ -243,6 +257,7 @@ def load_state():
         history = load_json(HISTORY_FILE, [])
         ledger = load_json(LEDGER_FILE, [])
         delegates = load_json(DELEGATES_FILE, [])
+        _lib_baseline_locked()
         # one-time migration, then a no-op: fill in ledger entries
         # for tracks downloaded before the ledger existed. only
         # ever ADDS missing entries (see _backfill_ledger_locked).
@@ -271,6 +286,81 @@ def save_queue():
 def save_library():
     with state_lock:
         save_json(LIBRARY_FILE, library)
+        _publish_library_diff_locked()
+
+
+def _lib_canonical(entry):
+    return json.dumps(entry, sort_keys=True, separators=(",", ":"))
+
+
+def _lib_baseline_locked():
+    """Snapshot the loaded library as already-published (version 0):
+    boot state is what a fresh snapshot sync returns, not a delta.
+    Caller holds state_lock."""
+    global _lib_version, _lib_events, _lib_published
+    _lib_version = 0
+    _lib_events = []
+    _lib_published = {e["id"]: _lib_canonical(e) for e in library
+                      if isinstance(e, dict) and e.get("id")}
+
+
+def _publish_library_diff_locked():
+    """Diff library against last published state; publish one
+    versioned delta batch if anything changed. Centralized here so
+    every mutation site (download, delegate complete, tag edit,
+    retag, delete) publishes without each remembering to. Caller
+    holds state_lock."""
+    global _lib_version, _lib_published
+    current = {}
+    changes = []
+    for e in library:
+        if not isinstance(e, dict) or not e.get("id"):
+            continue
+        canon = _lib_canonical(e)
+        current[e["id"]] = canon
+        if _lib_published.get(e["id"]) != canon:
+            changes.append({"op": "upsert", "id": e["id"],
+                            "entry": json.loads(canon)})
+    for lib_id in _lib_published:
+        if lib_id not in current:
+            changes.append({"op": "delete", "id": lib_id})
+    _lib_published = current
+    if not changes:
+        return None
+    with _lib_cond:
+        _lib_version += 1
+        event = {"epoch": LIBRARY_EPOCH, "version": _lib_version,
+                 "changes": changes}
+        _lib_events.append(event)
+        del _lib_events[:-LIBRARY_EVENT_WINDOW]
+        _lib_cond.notify_all()
+    return event
+
+
+def library_snapshot():
+    """{epoch, version, ttl_seconds, entries} -- the sync-once
+    payload. entries sorted like /api/library.json."""
+    with state_lock:
+        entries = sorted((json.loads(_lib_canonical(e)) for e in library
+                          if isinstance(e, dict) and e.get("id")),
+                         key=lambda e: e.get("added_at", ""))
+    with _lib_cond:
+        version = _lib_version
+    return {"epoch": LIBRARY_EPOCH, "version": version,
+            "ttl_seconds": LIBRARY_SNAPSHOT_TTL, "entries": entries}
+
+
+def library_events_since(epoch, since):
+    """(events, resync_reason). resync when epoch mismatched or the
+    client's version fell out of the retained window (gap)."""
+    with _lib_cond:
+        if epoch != LIBRARY_EPOCH:
+            return [], "epoch"
+        if since > _lib_version:
+            return [], "ahead"
+        if _lib_events and since < _lib_events[0]["version"] - 1:
+            return [], "gap"
+        return [e for e in _lib_events if e["version"] > since], None
 
 
 def save_history():
@@ -3713,6 +3803,62 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _library_events(self, qs):
+        """sse delta stream (1.8.0). ?epoch=&since= or Last-Event-ID
+        'epoch:version'. replays retained deltas after `since`, then
+        streams live; sends event:resync and closes when the client
+        must snapshot-sync again (epoch/gap/ahead). heartbeat comment
+        keeps proxies from idling the connection out."""
+        epoch = (qs.get("epoch") or [""])[0]
+        since_raw = (qs.get("since") or [""])[0]
+        last_id = self.headers.get("Last-Event-ID", "")
+        if ":" in last_id:
+            # reconnect: Last-Event-ID is fresher than the query the
+            # client originally subscribed with -- it wins.
+            epoch, _, since_raw = last_id.rpartition(":")
+        try:
+            since = int(since_raw)
+        except (TypeError, ValueError):
+            since = -1
+        self.send_response(200)
+        self._cors()
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+        def send(event, data, event_id=None):
+            lines = []
+            if event_id:
+                lines.append("id: " + event_id)
+            lines.append("event: " + event)
+            lines.append("data: " + json.dumps(data))
+            self.wfile.write(("\n".join(lines) + "\n\n").encode())
+            self.wfile.flush()
+
+        events, resync = library_events_since(epoch, since)
+        if resync:
+            send("resync", {"reason": resync, "epoch": LIBRARY_EPOCH})
+            return
+        send("hello", {"epoch": LIBRARY_EPOCH, "version": since,
+                       "ttl_seconds": LIBRARY_SNAPSHOT_TTL})
+        cursor = since
+        while True:
+            for e in events:
+                send("delta", e, "%s:%d" % (e["epoch"], e["version"]))
+                cursor = e["version"]
+            with _lib_cond:
+                _lib_cond.wait(timeout=LIBRARY_SSE_HEARTBEAT)
+            events, resync = library_events_since(epoch, cursor)
+            if resync:
+                send("resync", {"reason": resync,
+                                "epoch": LIBRARY_EPOCH})
+                return
+            if not events:
+                self.wfile.write(b": heartbeat\n\n")
+                self.wfile.flush()
+
     def _reject_delegate_bearer(self, path):
         """A delegate token is scoped to /api/delegate/* only.
         Presented anywhere else -- enqueue, delete, library, even
@@ -3753,9 +3899,33 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             return self._status()
         if path == "/api/library.json":
+            # legacy full-array shape, kept for old clients. etag is
+            # epoch:version -- conditional requests 304 while
+            # unchanged, but polling this is deprecated (1.8.0):
+            # sync /api/library/snapshot once, then subscribe to
+            # /api/library/events for deltas.
+            with _lib_cond:
+                etag = '"%s:%d"' % (LIBRARY_EPOCH, _lib_version)
+                version = _lib_version
+            headers = {"ETag": etag, "Cache-Control": "no-cache",
+                       "X-Library-Epoch": LIBRARY_EPOCH,
+                       "X-Library-Version": str(version)}
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self._cors()
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             with state_lock:
                 lib = sorted(library, key=lambda e: e.get("added_at", ""))
-            return self._json(200, lib)
+            return self._json(200, lib, headers)
+        if path == "/api/library/snapshot":
+            return self._json(200, library_snapshot(),
+                              {"Cache-Control": "no-store"})
+        if path == "/api/library/events":
+            return self._library_events(qs)
         if path == "/api/login":
             return self._json(200, {"ok": True, "message": "POST passcode to log in"})
         if path == "/api/search":

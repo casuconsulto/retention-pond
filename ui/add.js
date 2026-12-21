@@ -8,11 +8,12 @@
 // data-service attribute (baked by build.py from ADD_SERVICE_URL). auth is a
 // passcode session cookie from the service (/api/login) — the page
 // prompts once and stays logged in on this device. nothing here touches
-// the play log or the library index; downloads land in the library via
-// the service's library.json, picked up by build.py on the next build.
+// the play log or the library index; downloads land in the library and
+// publish as versioned deltas (library pubsub, oz dec 20 2026).
 //
 // spa shape: initAdd() starts the page (disk poll, queue poll, library
-// refresh, auth check) and destroy() stops both polls — the timers are
+// snapshot sync + delta subscription, auth check) and destroy() stops
+// the polls and the subscription — the timers/connection are
 // the only thing that outlives the swapped-out nodes, so clearing them
 // is the whole teardown. the script auto-runs on a full load; the
 // player calls window.__spaAdd.init() after an in-app navigation to
@@ -807,8 +808,8 @@
   // ---- recently added (live: the build-time list goes stale) ------------
   // the /add page's "recently added" list is baked at build time, so it
   // says "nothing added yet" until the next rebuild even when downloads
-  // have landed. refresh it from the service's public library.json so a
-  // download shows up here right away. in the la.playa embed the rows
+  // have landed. sync the service snapshot once and subscribe to
+  // deltas so a download shows up here right away, no polling. in the la.playa embed the rows
   // reuse the track_li markup (a.t + data-*), so the player registry
   // picks them up via window.__playerRegisterRows and they play inline
   // like the rest. on the standalone page there is no registry, so the
@@ -821,6 +822,12 @@
   // look their entry up here for the play control (the job itself
   // carries only source + origin_id, no audio url).
   var libraryById = {};
+  // library pubsub state (oz dec 20 2026): sync snapshot once, cache,
+  // apply sse deltas; resync on gap/epoch/ttl. no library polling.
+  var libEpoch = null;
+  var libVersion = -1;
+  var libEvents = null;
+  var libExpiryTimer = null;
   // decided once per refresh: inline playback is available exactly when
   // the player's row registry is present. no config flag to drift.
   function canPlayInline() {
@@ -871,41 +878,74 @@
     var n = recentEl ? recentEl.querySelectorAll('li a.t').length : 0;
     recentCountEl.textContent = '(' + n + ' track' + (n === 1 ? '' : 's') + ')';
   }
-  function refreshLibrary() {
+  function renderLibrary() {
     if (!recentEl) return;
-    svc('/api/library.json').then(function (r) {
-      if (!r.ok) throw new Error('library fetch failed');
-      return r.json();
-    }).then(function (lib) {
-      var sorted = (Array.isArray(lib) ? lib : []).slice().sort(function (a, b) {
-        return String(b.added_at || '').localeCompare(String(a.added_at || ''));
+    var sorted = Object.keys(libraryById).map(function (id) {
+      return libraryById[id];
+    }).sort(function (a, b) {
+      return String(b.added_at || '').localeCompare(String(a.added_at || ''));
+    });
+    var items = sorted.slice(0, 50);
+    if (!items.length) {
+      recentEl.innerHTML = '<li><span class="sub">nothing added yet — search above and queue a track.</span></li>';
+    } else {
+      recentEl.innerHTML = items.map(function (e) {
+        return '<li data-title="' + escHtml(((e.title || '') + ' ' + (e.artist || '')).toLowerCase()) + '">'
+          + trackAnchorHtml(e)
+          + '<button type="button" class="r-del" data-id="' + escHtml(e.id) + '">delete</button></li>';
+      }).join('');
+      bindDeleteButtons(recentEl);
+    }
+    updateRecentCount();
+    if (window.__playerRegisterRows) window.__playerRegisterRows(recentEl);
+    refreshHistory();
+  }
+  function subscribeLibrary() {
+    if (libEvents || typeof EventSource === 'undefined') return;
+    var url = SERVICE + '/api/library/events?epoch='
+      + encodeURIComponent(libEpoch) + '&since=' + libVersion;
+    libEvents = new EventSource(url, { withCredentials: true });
+    libEvents.addEventListener('delta', function (ev) {
+      var delta = JSON.parse(ev.data);
+      if (delta.epoch !== libEpoch) { resyncLibrary(); return; }
+      if (delta.version <= libVersion) return; // replay overlap
+      if (delta.version !== libVersion + 1) { resyncLibrary(); return; }
+      (delta.changes || []).forEach(function (change) {
+        if (change.op === 'delete') delete libraryById[change.id];
+        else if (change.op === 'upsert' && change.entry) {
+          libraryById[change.id] = change.entry;
+        }
       });
-      // recently-added shows the newest 50, but the id map keeps the
-      // whole library: a history (or done queue) row whose track is
-      // older than the newest 50 is still in the library, and still
-      // gets its play anchor and delete button.
-      var items = sorted.slice(0, 50);
+      libVersion = delta.version;
+      renderLibrary();
+    });
+    libEvents.addEventListener('resync', function () {
+      resyncLibrary();
+    });
+    // onerror: EventSource reconnects itself and sends
+    // Last-Event-ID; the service replays retained deltas after it.
+  }
+  function resyncLibrary() {
+    if (libEvents) { libEvents.close(); libEvents = null; }
+    syncLibrary();
+  }
+  function syncLibrary() {
+    if (!recentEl) return;
+    svc('/api/library/snapshot').then(function (r) {
+      if (!r.ok) throw new Error('snapshot fetch failed');
+      return r.json();
+    }).then(function (snap) {
+      libEpoch = snap.epoch;
+      libVersion = snap.version;
       libraryById = {};
-      sorted.forEach(function (e) { libraryById[e.id] = e; });
-      if (!items.length) {
-        recentEl.innerHTML = '<li><span class="sub">nothing added yet — search above and queue a track.</span></li>';
-      } else {
-        recentEl.innerHTML = items.map(function (e) {
-          return '<li data-title="' + escHtml(((e.title || '') + ' ' + (e.artist || '')).toLowerCase()) + '">'
-            + trackAnchorHtml(e)
-            // every recently-added row is a service-library download
-            // by construction, so every row gets a delete button.
-            + '<button type="button" class="r-del" data-id="' + escHtml(e.id) + '">delete</button></li>';
-        }).join('');
-        bindDeleteButtons(recentEl);
-      }
-      updateRecentCount();
-      if (window.__playerRegisterRows) window.__playerRegisterRows(recentEl);
-      // the library is what makes a history row playable: a history
-      // entry whose track is still in the library gets the play
-      // anchor, a deleted one gets none — so re-render history once
-      // the library lands (and on every later library refresh).
-      refreshHistory();
+      (snap.entries || []).forEach(function (e) {
+        libraryById[e.id] = e;
+      });
+      renderLibrary();
+      subscribeLibrary();
+      if (libExpiryTimer) clearTimeout(libExpiryTimer);
+      libExpiryTimer = setTimeout(resyncLibrary,
+        (snap.ttl_seconds || 86400) * 1000);
     }).catch(function () {
       /* leave the build-time snapshot in place */
     });
@@ -1121,7 +1161,6 @@
       var jobs = Array.isArray(d) ? d : ((d && d.jobs) || []);
       var done = 0;
       jobs.forEach(function (j) { if (j.status === 'done') done += 1; });
-      if (lastDone !== -1 && done !== lastDone) refreshLibrary();
       lastDone = done;
       // "clear done" only makes sense while done rows exist.
       if (clearDoneBtn) clearDoneBtn.hidden = done === 0;
@@ -1211,7 +1250,7 @@
 
     refreshDisk();
     diskTimer = setInterval(refreshDisk, 30000);
-    refreshLibrary();
+    syncLibrary();
     checkAuth();
     // teardown for in-app navigation away from /add: stop both polls
     // (the queue poll every 2s, the disk poll every 30s). the listeners
@@ -1220,6 +1259,8 @@
     currentDestroy = function () {
       if (queueTimer) { clearInterval(queueTimer); queueTimer = null; }
       if (diskTimer) { clearInterval(diskTimer); diskTimer = null; }
+      if (libEvents) { libEvents.close(); libEvents = null; }
+      if (libExpiryTimer) { clearTimeout(libExpiryTimer); libExpiryTimer = null; }
     };
   }
   window.__spaAdd = {

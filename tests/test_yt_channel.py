@@ -245,7 +245,7 @@ class YtChannelTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("channel", out["error"])
         status, out = self._req("/api/status")
-        self.assertEqual(out.get("version"), "1.7.1")
+        self.assertEqual(out.get("version"), "1.8.0")
 
     # ----------------------------------------------------------- handle
     def test_b_handle_resolution_shape_annotation(self):
