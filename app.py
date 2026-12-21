@@ -3843,6 +3843,13 @@ class Handler(BaseHTTPRequestHandler):
             return
         send("hello", {"epoch": LIBRARY_EPOCH, "version": since,
                        "ttl_seconds": LIBRARY_SNAPSHOT_TTL})
+        if (qs.get("replay") or [""])[0] == "1":
+            # delta-sync for short-lived clients (process-per-request
+            # ssr): replay retained deltas after `since`, then close
+            # instead of holding the stream open.
+            for e in events:
+                send("delta", e, "%s:%d" % (e["epoch"], e["version"]))
+            return
         cursor = since
         while True:
             for e in events:

@@ -171,6 +171,19 @@ class LibraryPubsubTest(unittest.TestCase):
         self.assertEqual(events[1]["event"], "delta")
         self.assertEqual(events[1]["data"]["version"], 1)
 
+    def test_replay_closes_after_deltas(self):
+        with app.state_lock:
+            app.library.append(_entry("yt:two"))
+        app.save_library()
+        status, headers, body = self.get(
+            "/api/library/events?epoch=%s&since=0&replay=1"
+            % app.LIBRARY_EPOCH)
+        self.assertEqual(status, 200)
+        text = body.decode()
+        self.assertIn("event: hello", text)
+        self.assertIn("event: delta", text)
+        self.assertIn('"version": 1', text)
+
     def test_library_json_etag_304(self):
         status, headers, body = self.get("/api/library.json")
         self.assertEqual(status, 200)
