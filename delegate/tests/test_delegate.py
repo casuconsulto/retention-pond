@@ -543,9 +543,10 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(self.store.pending()), 1)
         self.assertTrue(os.path.exists(
             os.path.join(self.workdir, "hold", "job1.mp3")))
-        # master returns: flush delivers it
+        # master returns after backoff window: flush delivers it
         outcomes = pd.flush_holds(FakeClient(), self.store,
-                                  sleep=self.no_sleep)
+                                  sleep=self.no_sleep,
+                                  now=9999999999)
         self.assertEqual(outcomes, {"done": 1})
         self.assertEqual(self.store.entries(), [])
 
@@ -560,6 +561,50 @@ class DeliveryTests(unittest.TestCase):
         self.assertFalse(fail_calls[0][3])  # not a wall failure
         self.assertIn("422", fail_calls[0][2])
         self.assertEqual(self.store.entries(), [])
+
+    def test_oversize_refused_locally_never_uploaded(self):
+        # master 413 + close-without-reading-body looks like
+        # SSLEOF to a streaming delegate; oversize must fail
+        # locally before any PUT (dec 22 2026 retry loop).
+        path = os.path.join(self.workdir, "hold", "job1.mp3")
+        with open(path, "wb") as f:
+            f.truncate(pd.ARTIFACT_MAX_BYTES + 1)
+        client = FakeClient()
+        outcome = pd.deliver_artifact(client, self.store, self.entry,
+                                      sleep=self.no_sleep)
+        self.assertEqual(outcome, "failed")
+        self.assertEqual([c[0] for c in client.calls], ["fail"])
+        self.assertIn("oversize", client.calls[0][2])
+        self.assertEqual(self.store.entries(), [])
+
+    def test_held_entry_backs_off_then_gives_up_stranded(self):
+        client = FakeClient(upload_outcomes=[
+            pd.MasterUnreachable("ssl eof")] * 30)
+        outcome = pd.deliver_artifact(client, self.store, self.entry,
+                                      max_attempts=1,
+                                      sleep=self.no_sleep)
+        self.assertEqual(outcome, "held")
+        entry = self.store.pending()[0]
+        self.assertEqual(entry["delivery_attempts"], 1)
+        self.assertGreater(entry["next_retry_at"], 0)
+        # inside backoff window: flush does not retry
+        outcomes = pd.flush_holds(client, self.store,
+                                  sleep=self.no_sleep)
+        self.assertEqual(outcomes, {"backoff": 1})
+        # attempts exhausted: stranded with named reason, bytes kept
+        self.store.update("job1", delivery_attempts=
+                          pd.DELIVERY_MAX_ATTEMPTS - 1,
+                          next_retry_at=0)
+        entry = self.store.pending()[0]
+        outcome = pd.deliver_artifact(client, self.store, entry,
+                                      max_attempts=1,
+                                      sleep=self.no_sleep)
+        self.assertEqual(outcome, "stranded")
+        self.assertEqual(self.store.pending(), [])
+        stranded = self.store.entries()[0]
+        self.assertIn("gave up", stranded["stranded_reason"])
+        self.assertTrue(os.path.exists(
+            os.path.join(self.workdir, "hold", "job1.mp3")))
 
     def test_other_4xx_strands_and_keeps_bytes(self):
         client = FakeClient(upload_outcomes=[

@@ -209,9 +209,15 @@ plain language when it does.
 - **delivery:** artifact upload is a single streamed PUT
   (sha256 in a header, computed by streaming the file — mp3s are
   never buffered whole in ram; a 1gb box is a fine delegate).
-  network failures retry the whole PUT with backoff. a 422
-  (master verification failed) or 413 (oversize) becomes an
-  ordinary fail report. other definitive rejections strand the
+  network failures retry the whole PUT with backoff. artifacts
+  over the master's 50mb cap are refused locally before upload
+  (master 413 + close-without-reading-body reads as SSLEOF to a
+  streaming delegate, which retried a 72mb talk every ~7s
+  forever, dec 22 2026) and become an ordinary fail report, as
+  do 422 (master verification failed) and 413 responses. held
+  entries carry persisted delivery attempts with exponential
+  next-retry backoff (30s doubling to 1h); after 20 attempts an
+  entry strands with a named reason, bytes kept. other definitive rejections strand the
   entry on disk for the operator instead of retrying forever or
   deleting bytes.
 - **pipeline:** yt-dlp `--no-playlist -f bestaudio/best

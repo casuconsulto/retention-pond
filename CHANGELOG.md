@@ -1,5 +1,18 @@
 # changelog
 
+## delegate 1.4.1 — 2026-12-22
+
+- oversize artifacts (>50mb master cap) refused locally before
+  upload, converted to ordinary fail report. master 413 +
+  close-without-reading-body surfaced as SSLEOF in the streaming
+  delegate, classified unreachable, retried every ~7s forever
+  (72mb "Letting Go - Alan Watts", job 1797261568765-f0ba640f,
+  4,337 syslog 413s).
+- held entries: persisted delivery_attempts + exponential
+  next_retry_at backoff (30s -> 1h cap) across flushes; after
+  20 attempts stranded with named reason, bytes kept.
+- tests: delegate/tests 65 (2 new).
+
 ## 1.9.0 — 2026-12-22
 
 - source-playlist facts (oz dec 22 2026: pond downloads music,

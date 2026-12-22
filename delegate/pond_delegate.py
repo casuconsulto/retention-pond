@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-DELEGATE_VERSION = "1.4.0"
+DELEGATE_VERSION = "1.4.1"
 LRCLIB_API = "https://lrclib.net/api/get"
 USER_AGENT = "pond-delegate/%s" % DELEGATE_VERSION
 
@@ -98,6 +98,19 @@ CLAIM_POLL_SECS = 5.0
 BACKOFF_CAP_SECS = 60.0
 HOLD_LOUD_AFTER_SECS = 24 * 3600
 COVER_MAX_BYTES = 3 * 1024 * 1024
+# mirror of master ARTIFACT_MAX_BYTES (app.py). checked locally
+# before upload: master 413s and closes without reading the body,
+# so a delegate still streaming 50mb+ sees SSLEOF, classifies it
+# unreachable, and retries forever (72mb alan watts talk,
+# 4,337 syslog 413s, dec 22 2026). never PUT what master refuses.
+ARTIFACT_MAX_BYTES = 50 * 1024 * 1024
+# held-entry delivery budget across flushes: persisted attempts +
+# exponential next-retry, then stranded with a named reason.
+# without this, flush_holds retries a poisoned entry every claim
+# loop (~7s) forever.
+DELIVERY_MAX_ATTEMPTS = 20
+DELIVERY_BACKOFF_BASE_SECS = 30.0
+DELIVERY_BACKOFF_CAP_SECS = 3600.0
 
 
 def log(msg):
@@ -669,6 +682,14 @@ class HoldStore:
                              if e.get("job_id") != job_id]
             self._save_locked()
         return gone[0] if gone else None
+
+    def update(self, job_id, **fields):
+        """merge fields into one entry; persisted."""
+        with self._lock:
+            for e in self._entries:
+                if e.get("job_id") == job_id:
+                    e.update(fields)
+            self._save_locked()
 
     def mark_stranded(self, job_id, reason):
         """master definitively rejected this entry: keep the bytes,
@@ -1258,6 +1279,35 @@ def _cover_payload(store, entry):
             "bytes_base64": base64.b64encode(raw).decode("ascii")}
 
 
+def _held_or_stranded(store, entry, last_error):
+    """record one failed delivery round on the persisted entry.
+
+    attempts + next_retry_at survive restarts, so flush_holds
+    backs off exponentially instead of retrying every claim loop.
+    past DELIVERY_MAX_ATTEMPTS the entry strands with a named
+    reason (bytes kept) instead of looping forever.
+    """
+    job_id = entry.get("job_id")
+    attempts = int(entry.get("delivery_attempts") or 0) + 1
+    if attempts >= DELIVERY_MAX_ATTEMPTS:
+        reason = ("delivery gave up after %d attempts: %s"
+                  % (attempts, last_error))[:290]
+        log("!!! job %s %s; stranding entry, bytes kept"
+            % (job_id, reason))
+        store.update(job_id, delivery_attempts=attempts,
+                     last_delivery_error=str(last_error)[:290])
+        store.mark_stranded(job_id, reason)
+        return "stranded"
+    delay = min(DELIVERY_BACKOFF_CAP_SECS,
+                DELIVERY_BACKOFF_BASE_SECS * (2 ** (attempts - 1)))
+    store.update(job_id, delivery_attempts=attempts,
+                 next_retry_at=time.time() + delay,
+                 last_delivery_error=str(last_error)[:290])
+    log("job %s delivery attempt %d/%d failed; next retry in %ds"
+        % (job_id, attempts, DELIVERY_MAX_ATTEMPTS, int(delay)))
+    return "held"
+
+
 def _report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
     """deliver a fail report; returns acked|held|stranded|dropped.
 
@@ -1267,16 +1317,19 @@ def _report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
     so the entry drops. other 4xx strand it for the operator.
     """
     job_id = entry.get("job_id")
+    last_error = "master unreachable"
     for attempt in range(max_attempts):
         try:
             resp = client.fail(job_id, entry.get("lease_id"),
                                entry.get("error") or "",
                                entry.get("wall_signature"))
         except MasterUnreachable as e:
+            last_error = str(e)
             log("fail report for job %s could not reach master (%s); "
                 "holding it" % (job_id, e))
         except MasterHTTPError as e:
             if e.retryable:
+                last_error = "master http %d" % e.status
                 log("fail report for job %s got master http %d; "
                     "holding it" % (job_id, e.status))
             elif e.status in (404, 409):
@@ -1302,7 +1355,30 @@ def _report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
             return "acked"
         if attempt + 1 < max_attempts:
             sleep(min(30.0, 2.0 * (2 ** attempt)))
-    return "held"
+    return _held_or_stranded(store, entry, last_error)
+
+
+def _reject_artifact(client, store, entry, reason, max_attempts,
+                     sleep):
+    """convert a definitively-undeliverable artifact to an
+    ordinary fail report; acked fail cleans the bad bytes up."""
+    job_id = entry.get("job_id")
+    log("job %s: %s; reporting ordinary failure" % (job_id, reason))
+    fail_entry = {
+        "kind": "fail", "job_id": job_id,
+        "lease_id": entry.get("lease_id"),
+        "source": entry.get("source"),
+        "error": ("delegate artifact rejected: " + reason)[:290],
+        "wall_signature": False,
+        "held_since": entry.get("held_since") or time.time(),
+        "status": "held",
+        "artifact": entry.get("artifact"),
+        "cover": entry.get("cover"),
+    }
+    store.add(fail_entry)
+    outcome = _report_fail(client, store, fail_entry,
+                           max_attempts=max_attempts, sleep=sleep)
+    return "failed" if outcome == "acked" else outcome
 
 
 def _deliver_artifact(client, store, entry, max_attempts=4,
@@ -1324,7 +1400,15 @@ def _deliver_artifact(client, store, entry, max_attempts=4,
             % (job_id, artifact_abs))
         store.mark_stranded(job_id, "artifact file missing")
         return "stranded"
-
+    size = os.path.getsize(artifact_abs)
+    if size > ARTIFACT_MAX_BYTES:
+        return _reject_artifact(
+            client, store, entry,
+            "artifact oversize for master: %d bytes over %d cap "
+            "(413, refused locally before upload)"
+            % (size, ARTIFACT_MAX_BYTES),
+            max_attempts, sleep)
+    last_error = "master unreachable"
     for attempt in range(max_attempts):
         try:
             client.upload_artifact(job_id, entry.get("lease_id"),
@@ -1333,37 +1417,22 @@ def _deliver_artifact(client, store, entry, max_attempts=4,
                 job_id, entry.get("lease_id"), entry.get("sha256"),
                 entry.get("metadata") or {}, _cover_payload(store, entry))
         except MasterUnreachable as e:
+            last_error = str(e)
             log("delivery of job %s could not reach master (%s); "
                 "holding artifact locally" % (job_id, e))
         except MasterHTTPError as e:
             if e.retryable:
+                last_error = "master http %d" % e.status
                 log("delivery of job %s got master http %d; holding "
                     "artifact locally" % (job_id, e.status))
             elif e.status in (422, 413):
                 reason = ("master verification failed (422)"
                           if e.status == 422
                           else "artifact oversize for master (413)")
-                log("job %s: %s; reporting ordinary failure"
-                    % (job_id, reason))
-                fail_entry = {
-                    "kind": "fail", "job_id": job_id,
-                    "lease_id": entry.get("lease_id"),
-                    "source": entry.get("source"),
-                    "error": ("delegate artifact rejected: " + reason
-                              + (": " + e.body if e.body else ""))[:290],
-                    "wall_signature": False,
-                    "held_since": entry.get("held_since") or time.time(),
-                    "status": "held",
-                    # keep the file paths so an acked fail report
-                    # cleans the verified-bad bytes up with it
-                    "artifact": entry.get("artifact"),
-                    "cover": entry.get("cover"),
-                }
-                store.add(fail_entry)
-                outcome = _report_fail(client, store, fail_entry,
-                                      max_attempts=max_attempts,
-                                      sleep=sleep)
-                return "failed" if outcome == "acked" else outcome
+                if e.body:
+                    reason += ": " + e.body
+                return _reject_artifact(client, store, entry, reason,
+                                        max_attempts, sleep)
             else:
                 log("!!! delivery of job %s rejected (master http "
                     "%d: %s); stranding entry, bytes kept in hold/"
@@ -1384,7 +1453,7 @@ def _deliver_artifact(client, store, entry, max_attempts=4,
             return status
         if attempt + 1 < max_attempts:
             sleep(min(30.0, 2.0 * (2 ** attempt)))
-    return "held"
+    return _held_or_stranded(store, entry, last_error)
 
 
 def report_fail(client, store, entry, max_attempts=4, sleep=time.sleep):
@@ -1429,15 +1498,21 @@ def deliver_artifact(client, store, entry, max_attempts=4,
         store.end_delivery(entry.get("job_id"))
 
 
-def flush_holds(client, store, sleep=time.sleep):
+def flush_holds(client, store, sleep=time.sleep, now=None):
     """one pass over held entries; returns {outcome: count}.
 
     called on startup, on reconnect, and periodically from the
-    claim loop. stranded entries are skipped (operator territory)
-    and overdue entries log loudly -- they are never deleted.
+    claim loop. stranded entries are skipped (operator territory),
+    entries inside their delivery backoff window are skipped
+    (outcome "backoff"), and overdue entries log loudly -- they
+    are never deleted.
     """
+    now = time.time() if now is None else now
     outcomes = {}
     for entry in store.pending():
+        if float(entry.get("next_retry_at") or 0) > now:
+            outcomes["backoff"] = outcomes.get("backoff", 0) + 1
+            continue
         if entry.get("kind") == "fail":
             outcome = report_fail(client, store, entry,
                                   max_attempts=1, sleep=sleep)
