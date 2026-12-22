@@ -221,7 +221,7 @@ class DeleteCancelTest(unittest.TestCase):
     # -- tests
     def test_a_status_reports_1_2_0(self):
         _, body = self._get("/api/status", auth=False)
-        self.assertEqual(json.loads(body).get("version"), "1.8.0")
+        self.assertEqual(json.loads(body).get("version"), "1.9.0")
 
     def test_b_delete_removes_entry_and_files(self):
         yt_dir = os.path.join(self.audio, "youtube")

@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 QUEUE_FILE = os.path.join(BASE, "queue.json")
 LIBRARY_FILE = os.path.join(BASE, "library.json")
@@ -188,7 +188,7 @@ if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
 COOKIE_NAME = "tunes-add-session"
-MB_UA = "retention-pond/1.8.0 (https://tunes.casuconsulto.click; oz)"
+MB_UA = "retention-pond/1.9.0 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
 state_lock = threading.Lock()
@@ -662,6 +662,68 @@ def _clean_origin(value):
             re.search(r"[\x00-\x1f\x7f]", origin):
         return None, "origin too long or contains control chars"
     return origin, None
+
+
+def _clean_playlist(value):
+    """Validate an enqueue source-playlist tag (1.9.0, oz
+    2026-12-22): {name, url?, id?}. Returns (playlist_or_None,
+    error_or_None). Absent is fine; present-but-invalid is an
+    error, never silently dropped -- a caller who meant to name
+    the playlist a batch came from must not lose it quietly.
+    pond records these facts only; turning them into an actual
+    playlist is la.playa's job."""
+    if value is None:
+        return None, None
+    if not isinstance(value, dict):
+        return None, "playlist must be an object {name, url?, id?}"
+    name = value.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return None, "playlist.name must be a non-empty string"
+    name = name.strip()
+    if len(name) > 200:
+        return None, "playlist.name too long (max 200)"
+    out = {"name": name, "url": "", "id": ""}
+    for field in ("url", "id"):
+        v = value.get(field)
+        if v is None:
+            continue
+        if not isinstance(v, str):
+            return None, "playlist.%s must be a string" % field
+        v = v.strip()
+        if len(v) > 500:
+            return None, "playlist.%s too long (max 500)" % field
+        out[field] = v
+    return out, None
+
+
+def _playlist_key(source, playlist):
+    """Stable identity for a source playlist: explicit/derived id
+    first, then a youtube list= param parsed from the url, then a
+    name hash. Same playlist resubmitted -> same key, so la.playa
+    derivation is idempotent."""
+    pid = (playlist.get("id") or "").strip()
+    if not pid and playlist.get("url"):
+        try:
+            qs = urllib.parse.parse_qs(
+                urllib.parse.urlparse(playlist["url"]).query)
+            pid = (qs.get("list") or [""])[0].strip()
+        except Exception:
+            pid = ""
+    if pid:
+        return "%s:%s" % (source, pid)
+    digest = hashlib.sha256(
+        playlist["name"].encode("utf-8")).hexdigest()[:16]
+    return "%s:name:%s" % (source, digest)
+
+
+def _source_playlist_stamp(source, playlist, position, total):
+    return {
+        "key": _playlist_key(source, playlist),
+        "name": playlist["name"],
+        "url": playlist.get("url") or "",
+        "position": position,
+        "total": total,
+    }
 
 
 def _queue_position_locked(job_id):
@@ -2990,6 +3052,7 @@ def process_job(job):
             "acoustid_id": correction["acoustid_id"],
             "supplied_artist": correction["supplied_artist"],
             "origin": job.get("origin") or job.get("requester"),
+            "source_playlist": job.get("source_playlist"),
             "manual_fields": [],
             "year": int(tags["date"][:4]) if (tags.get("date") or "")[:4].isdigit() else None,
             "track_number": None,
@@ -4671,6 +4734,7 @@ class Handler(BaseHTTPRequestHandler):
                     "supplied_artist": correction["supplied_artist"],
                     "origin": job.get("origin")
                         or job.get("requester"),
+                    "source_playlist": job.get("source_playlist"),
                     "manual_fields": [],
                     "year": int(correction["tags"]["date"][:4])
                             if (correction["tags"].get("date")
@@ -5088,6 +5152,13 @@ class Handler(BaseHTTPRequestHandler):
         origin, origin_error = _clean_origin(data.get("origin"))
         if origin_error:
             return self._json(400, {"error": origin_error})
+        # source-playlist facts (1.9.0): caller may name the
+        # playlist this submission came from on any shape;
+        # playlist_url expansion derives it when unnamed (below).
+        playlist_tag, playlist_error = _clean_playlist(
+            data.get("playlist"))
+        if playlist_error:
+            return self._json(400, {"error": playlist_error})
         override_tombstone = bool(data.get("override_tombstone"))
         # suno share links (suno.com/s/<code>) resolve to their
         # canonical song/playlist/album url first, whichever field
@@ -5209,6 +5280,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(502, {"error": "suno playlist lookup failed: %s"
                                             % str(e)[:200]})
                 album_name = pl.get("name") or ""
+                if playlist_tag is None and album_name:
+                    playlist_tag = {
+                        "name": album_name, "url": playlist_url,
+                        "id": m.group(1)}
                 for pc in pl.get("playlist_clips") or []:
                     c = pc.get("clip") or {}
                     if c.get("id"):
@@ -5249,6 +5324,18 @@ class Handler(BaseHTTPRequestHandler):
             # per-submission batch applied AFTER filtering in
             # _plan_enqueue, so the whole expansion is classified
             # and resubmitting pages through the rest.
+            if playlist_tag is None and results:
+                # derive from the expansion (1.9.0): flat entries
+                # carry playlist_title/playlist_id for a real
+                # playlist/set. a search url is not a playlist.
+                first = results[0]
+                derived_name = (first.get("playlist_title")
+                                or "").strip()
+                if derived_name and "search_query=" not in playlist_url \
+                        and "/results" not in playlist_url:
+                    playlist_tag = {
+                        "name": derived_name, "url": playlist_url,
+                        "id": str(first.get("playlist_id") or "")}
             for r in results:
                 entries.append({"id": r.get("id"),
                                 "title": r.get("title", ""),
@@ -5300,6 +5387,7 @@ class Handler(BaseHTTPRequestHandler):
             # explicit single-track submission.
             explicit = False
         seed_ids = seed_clip_ids() if source == "suno" else set()
+        sp_filled = False
         with state_lock:
             present_keys = set()
             for e in library:
@@ -5321,6 +5409,32 @@ class Handler(BaseHTTPRequestHandler):
                 not is_batch and not playlist_url else None
             track_before = _track_state_locked(
                 source, single["id"]) if single else {"state": None}
+            # source-playlist positions are submission order,
+            # assigned before dedupe filtering so order survives
+            # skips (present/queued/deleted) (1.9.0).
+            if playlist_tag is not None:
+                for i, e in enumerate(entries):
+                    e["_sp_stamp"] = _source_playlist_stamp(
+                        source, playlist_tag, i + 1, len(entries))
+                # tracks already in the library get the stamp
+                # filled in place (never overwritten): resubmitting
+                # a playlist retroactively names what is present,
+                # so la.playa can derive it without a redownload.
+                by_origin = {}
+                for e in entries:
+                    if e.get("id") and e["id"] not in by_origin:
+                        by_origin[e["id"]] = e["_sp_stamp"]
+                for lib_entry in library:
+                    if lib_entry.get("source_playlist"):
+                        continue
+                    _pfx, lib_origin = _split_library_id(
+                        lib_entry.get("id"))
+                    lib_source = lib_entry.get("source") or _pfx
+                    if lib_source == source and \
+                            lib_origin in by_origin:
+                        lib_entry["source_playlist"] = \
+                            by_origin[lib_origin]
+                        sp_filled = True
             to_queue, counts = _plan_enqueue(
                 entries, source, present_keys, active_keys, seed_ids,
                 deleted, explicit)
@@ -5350,6 +5464,8 @@ class Handler(BaseHTTPRequestHandler):
                     "added_at": now_iso(), "finished_at": None,
                     "tag_source": None,
                 }
+                if e.get("_sp_stamp"):
+                    job["source_playlist"] = e["_sp_stamp"]
                 if origin:
                     # requester attribution (1.6.0): persisted on
                     # the job, so it rides into history when the
@@ -5362,6 +5478,8 @@ class Handler(BaseHTTPRequestHandler):
             created_position = _queue_position_locked(
                 created[0]["job_id"]) if len(created) == 1 else None
         save_queue()
+        if sp_filled:
+            save_library()
         # additive response fields (1.2.0): truncated /
         # skipped_present / skipped_deleted ride along on every
         # enqueue response; the pre-1.2.0 fields keep their meaning.

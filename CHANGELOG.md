@@ -1,5 +1,22 @@
 # changelog
 
+## 1.9.0 — 2026-12-22
+
+- source-playlist facts (oz dec 22 2026: pond downloads music,
+  playlists are la.playa's job). enqueue accepts optional
+  top-level `playlist: {name, url?, id?}` on every shape;
+  playlist_url expansion derives name/id when unnamed
+  (yt-dlp flat playlist_title/playlist_id, suno name+uuid;
+  search urls derive nothing). jobs stamped
+  `source_playlist {key, name, url, position, total}` (position
+  pre-dedupe), persisted onto library entries at completion
+  (master + delegate), filled in place (never overwritten) for
+  already-present tracks on resubmit. invalid playlist = 400,
+  nothing queued. spec: specs repo
+  pond-playlists-to-la-playa.md.
+- tests: tests/test_source_playlist.py (8). version asserts
+  bumped in five suites.
+
 ## 1.8.0 — 2026-12-20
 
 - library pubsub (oz dec 20 2026: no polling library.json; the
