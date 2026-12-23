@@ -2086,14 +2086,71 @@ def _remove_partial_files(source, origin_id):
         pass
 
 
+def _raw_image_complete(raw):
+    """Truncated downloads decode into green-bottom jpgs (oz
+    2026-12-22, mente positiva: bottom 40% solid green). urllib
+    through the vm egress proxy can return short bodies without
+    raising, so check the container's own length markers."""
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return len(raw) >= int.from_bytes(raw[4:8], "little") + 8
+    if raw[:2] == b"\xff\xd8":  # jpeg ends with EOI
+        return raw.rstrip()[-2:] == b"\xff\xd9"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return b"IEND" in raw[-16:]
+    return True
+
+
+def _cover_green_bottom(jpg_path):
+    """Uninitialized-yuv green (0,135,0) filling the bottom strip:
+    uniform luma with a green chroma cast. a legit solid bottom
+    can false-positive; the caller retries another thumb, so the
+    cost is one refetch, never a wrong cover."""
+    try:
+        p = run(["ffmpeg", "-i", jpg_path, "-vf",
+                 "crop=iw:ih/20:0:ih-ih/20,format=yuv420p,signalstats,metadata=print",
+                 "-f", "null", "-"], timeout=30)
+        stats = {}
+        for line in (p.stderr or "").splitlines():
+            if "lavfi.signalstats." in line and "=" in line:
+                k, _, v = line.rpartition("=")
+                stats[k.rsplit(".", 1)[-1]] = float(v)
+        # hue ~45 is the uninitialized green; a legit solid
+        # orange/yellow bottom (soundcloud covers) sits elsewhere.
+        return (stats.get("YMIN") == stats.get("YMAX")
+                and stats.get("UAVG", 128) < 100
+                and 35 <= stats.get("HUEAVG", -1) <= 55)
+    except Exception:
+        return False
+
+
 def fetch_cover(thumb, subdir, stem, tmpdir, source):
     """Download cover art to <stem>.jpg; return (cover_url, jpg_path)."""
     if not thumb:
         return None, None
+    # youtube fallback thumbs, tried when the primary is truncated
+    # or converts green: the jpg variants ytimg always serves.
+    candidates = [thumb]
+    if source == "youtube" and "[" in stem and stem.endswith("]"):
+        vid = stem.rsplit("[", 1)[-1][:-1]
+        for q in ("sddefault", "hqdefault"):
+            candidates.append(
+                "https://i.ytimg.com/vi/%s/%s.jpg" % (vid, q))
+    for cand in candidates:
+        got = _fetch_cover_one(cand, subdir, stem, tmpdir, source)
+        if got[0]:
+            return got
+    return None, None
+
+
+def _fetch_cover_one(thumb, subdir, stem, tmpdir, source):
     try:
         raw = fetch_with_retry(thumb, "cover art",
                                headers={"User-Agent": MB_UA},
                                expect_json=False, timeout=30, tries=2)
+        if not _raw_image_complete(raw):
+            print("cover: truncated download from %s (%d bytes)"
+                  % (thumb, len(raw)), flush=True)
+            return None, None
         raw_path = os.path.join(tmpdir, "cover_raw")
         with open(raw_path, "wb") as f:
             f.write(raw)
@@ -2101,6 +2158,11 @@ def fetch_cover(thumb, subdir, stem, tmpdir, source):
         p = run(["ffmpeg", "-y", "-v", "error", "-i", raw_path, jpg_path],
                 timeout=60)
         if p.returncode == 0 and os.path.exists(jpg_path):
+            if _cover_green_bottom(jpg_path):
+                print("cover: green-bottom decode from %s, rejecting"
+                      % thumb, flush=True)
+                os.unlink(jpg_path)
+                return None, None
             os.chmod(jpg_path, 0o644)
             prefix = {"youtube": "/youtube/", "soundcloud": "/soundcloud/",
                       "suno": "/suno-added/"}[source]
