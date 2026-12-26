@@ -1,10 +1,10 @@
 # tunes-add — history / design notes
 
-detailed notes relocated from the readme in the newcomer readme pass:
-lineage, the operator's checklist with its incidents, the full api
-contract, and the semantics of the ledger, tagging correction, and
-delegates. the readme summarizes the current shape; CHANGELOG.md has
-the version-by-version record.
+design notes and the condensed contract: lineage, the operator's
+checklist, and the semantics of the ledger, tagging correction, and
+delegates. the [readme](../README.md) summarizes the current shape;
+[api-reference.md](api-reference.md) carries the full contract;
+CHANGELOG.md has the version-by-version record.
 
 ## lineage
 
@@ -124,8 +124,7 @@ no periodic retag, ever. precedence per field: (1) manual edits,
 never overwritten unless `force: true`; (2) supplied metadata
 (artist/album on the submission, plus the shipped
 `catalog_artists.json`); (3) acoustid fingerprint (score ≥ 0.7 fills,
-≥ 0.85 may replace; needs `ACOUSTID_KEY` + `fpcalc`, disabled-but-wired
-without them); (4) MusicBrainz text search (score thresholds per
+≥ 0.85 may replace; needs `ACOUSTID_KEY` + `fpcalc`, off without them); (4) MusicBrainz text search (score thresholds per
 field, duration must agree, a `(cover)` marker blocks confirming the
 named original artist); (5) direction-aware heuristic title split;
 (6) uploader fallback through an alias map. below threshold the best
@@ -167,6 +166,24 @@ origin}` answering exactly one of `queued` / `already_queued` /
 `in_library` / `tombstoned` (tombstone bypass only via
 `override_tombstone: true`), and retry/cancel by id.
 pause/bump/delete/drain are deliberately not in this contract.
+
+**library sync (1.8.0).** clients sync once from
+`GET /api/library/snapshot` (`{epoch, version, ttl_seconds,
+entries}`), then follow `GET /api/library/events?epoch=&since=`
+(server-sent events; `Last-Event-ID` as `epoch:version` also works)
+for versioned delta batches. an epoch change, a version gap, or ttl
+expiry answers `event: resync` and the client snapshot-syncs again.
+`/api/library.json` keeps its legacy array shape with an
+`epoch:version` etag; polling it is deprecated.
+
+**source-playlist facts (1.9.0).** the pond records where a track
+came from and leaves playlists themselves to the player: any enqueue
+shape accepts an optional `"playlist": {name, url?, id?}`, and a
+`playlist_url` expansion derives it when unnamed. queued jobs carry
+`source_playlist: {key, name, url, position, total}`, which persists
+onto the library entry and into history; resubmitting a playlist
+fills the stamp in on tracks already present, never overwriting it.
+full semantics in [api-reference.md](api-reference.md).
 
 a library entry: `id` (`yt:<video-id>` / `sc:<track-id>` /
 `suno:<clip-id>`), `title`, `artist`, `album`, `duration`,
