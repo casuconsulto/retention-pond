@@ -172,3 +172,9 @@ it with staff only.
 the operator checklist, incident history, and the full reference:
 [docs/api-reference.md](docs/api-reference.md) and
 [docs/history.md](docs/history.md).
+
+## glossary
+
+| term | meaning |
+|---|---|
+| la.* | modules of the local agent (the program on the maintainer's own machine) |
