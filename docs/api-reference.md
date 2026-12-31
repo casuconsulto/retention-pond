@@ -67,9 +67,17 @@ itself, despite having strong main-character energy in this readme:
   env removed, zero still soundcloud,suno pending an operator call on
   master rejoining youtube rotation through warp permanently.
 - **restart the service after config changes** (`.env`, `cookies.txt`).
-- **the passcode is shared.** anyone holding it can make the box
-  download arbitrary urls and write files. keep it with staff only.
-  shared passcode, shared consequences.
+- **unified auth.** `GET /login` 303s to the IdP
+  (auth.casuconsulto.click, oidc code+PKCE, client `pond`);
+  `/auth/callback` mints a 24h opaque property session
+  (`__Host-pond_session`, Secure HttpOnly SameSite=Lax) recording
+  principal/scopes/csrf. scopes: `pond:queue:read` (queue/search/
+  history/delegates list), `pond:queue:write` (enqueue/retry/
+  cancel/clear-done/delegate management), `pond:library:write`
+  (delete/tags/retag). session mutations need the `x-csrf-token`
+  header from `GET /api/session`. machine/delegate bearers are
+  unchanged and csrf-exempt. anyone granted queue:write can make
+  the box download arbitrary urls — keep that grant staff-only.
 
 ## the api contract (frozen — v1.0.0)
 
@@ -83,20 +91,22 @@ the bank out from under a client.
 |---|---|---|
 | `GET /api/status` | public; authed variant with session/machine bearer (1.6.0) | version, `max_workers`, disk totals/free/used + music-audio bytes, queue counts by status; public payload carries no queue contents/titles. authed adds `counts` (queued/running/failed/done), `oldest_queued_at` + `oldest_queued_age_seconds`, `delegates_online`, `delegates_walled`, `workers` + `worker_state` |
 | `GET /api/library.json` | public | completed downloads, oldest first |
-| `GET /api/login` | public | returns a message; the real login is the post below |
-| `POST /api/login` | passcode in body | sha-256 compare; sets the session cookie on success |
-| `GET /api/search?q=…&source=youtube\|soundcloud\|suno&offset=…&limit=…` | passcode session or machine bearer | search results (`id/title/uploader/duration/url/source`, plus additive `view_count`/`channel_id` since 1.7.0), paged (offset cap 190, limit ≤20), each annotated `state: in_library\|queued\|tombstoned\|null` + `position`/`library_id` (1.6.0). suno returns 501 — suno search is auth-gated, url paste is the supported route; unknown source 400s, no silent youtube fallback |
-| `GET /api/yt/channel?channel=…&offset=…&limit=…` | passcode session or machine bearer | a youtube channel's videos for tcpbot :yt (1.7.0): `channel` is an `@handle`, a `UC…` channel id, a youtube channel url (`/@`, `/channel/`, `/c/`, `/user/`, any tab, normalized to `/videos`), or a bare name resolved via youtube's channel-filter search (first channel entry, none → 404). strict input validation (youtube.com hosts only, handle/id charset) before any fetch — no arbitrary-url fetch. paged flat with `--playlist-items` (limit default 10 cap 50, offset cap 1000); answers `{channel: {name, id, url, handle}, results: [...]}` with results shaped + annotated like search. 429 surfaces as 429 |
-| `GET /api/queue` | passcode session or machine bearer | all jobs, newest first, with status + errors; items also carry additive `id`/`created_at`/`artist`/`origin`/`requester`/`position` (1-based among queued in claim order, else null) alongside the legacy keys (1.6.0); reading it sweeps done jobs older than 1 hour into the download history (see below) |
-| `GET /api/history` | passcode session | download history: done jobs that left the active queue, newest first, capped at the last 100 |
-| `POST /api/clear-done` | passcode session | moves ALL done jobs from the active queue to history immediately, regardless of age; returns `{"ok": true, "moved": N}` |
-| `POST /api/enqueue` | passcode session | one job (`{source, id, title, url}`, plus optional `explicit: true` — see the ledger below), a playlist/set/album expansion (`{playlist_url}`), or a batch of known entries (`{source, entries: [{id, title, url}]}` — see batch enqueue below); dedup by origin id; returns `{queued, skipped, truncated, skipped_present, skipped_deleted}` for a playlist or batch, or the same fields plus `status: "queued"\|"already"\|"deleted"` for a single track. 1.6.0 adds the machine shape `{url, origin, title?, override_tombstone?}` (bare track url, url is source authority) answering distinct `status: "queued"\|"in_library"\|"already_queued"\|"tombstoned"` with `id`/`position`/`library_id`; legacy single shape keeps its status values and gains `dedupe_status` + `id`/`position` additively; `origin` on any shape persists on the job (and history) |
-| `POST /api/retry` | passcode session or machine bearer | re-queues a failed job by `{id}` (legacy `{job_id}` also works; only failed jobs); returns `{ok, id, job_id, status: "queued", position}` |
-| `POST /api/delete` | passcode session | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json`, its mp3 + cover jpg from disk, and its download-history rows, and tombstones it in the ledger; returns `{ok, id, deleted, history_purged, queue_purged}`; 404 when the id is not in the library |
-| `POST /api/tags` | passcode session | manual id3 editor (1.5.0): single `{id, artist?, title?, album?, year?, track_number?, lyrics?}` → `{ok, entry}`, or bulk `{ids, set:{artist?, album?}}` (ids cap 500) → per-id `{results:[{id, ok, entry?\|error?}]}`, partial success, each track atomic; downloaded tracks only, seed/unknown 404 like delete |
-| `POST /api/retag` | passcode session | manual correction re-trigger (1.5.0): `{ids:[…]}` or `{all:true}`, optional `force`/`dry_run`; async → `{job_id, queued}`, progress at `GET /api/retag/<job_id>` |
-| `GET /api/retag/<job_id>` | passcode session | `{state, done, total, changed, skipped_manual, errors, …}` plus per-track audit results |
-| `POST /api/cancel` | passcode session or machine bearer | cancels a job by `{id}` (legacy `{job_id}` also works); queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400; returns `{ok, id, job_id, status: "cancelled"\|"cancelling"}` |
+| `GET /login` | public | 303 to the IdP authorize endpoint (unified auth) |
+| `GET /auth/callback` | public | oidc code exchange; mints the property session |
+| `GET /api/session` | public | `{authed, principal_id, username, scopes, csrf}` |
+| `POST /api/login` | — | 410: login moved to `/login` (unified auth) |
+| `GET /api/search?q=…&source=youtube\|soundcloud\|suno&offset=…&limit=…` | oidc session (scope) or machine bearer | search results (`id/title/uploader/duration/url/source`, plus additive `view_count`/`channel_id` since 1.7.0), paged (offset cap 190, limit ≤20), each annotated `state: in_library\|queued\|tombstoned\|null` + `position`/`library_id` (1.6.0). suno returns 501 — suno search is auth-gated, url paste is the supported route; unknown source 400s, no silent youtube fallback |
+| `GET /api/yt/channel?channel=…&offset=…&limit=…` | oidc session (scope) or machine bearer | a youtube channel's videos for tcpbot :yt (1.7.0): `channel` is an `@handle`, a `UC…` channel id, a youtube channel url (`/@`, `/channel/`, `/c/`, `/user/`, any tab, normalized to `/videos`), or a bare name resolved via youtube's channel-filter search (first channel entry, none → 404). strict input validation (youtube.com hosts only, handle/id charset) before any fetch — no arbitrary-url fetch. paged flat with `--playlist-items` (limit default 10 cap 50, offset cap 1000); answers `{channel: {name, id, url, handle}, results: [...]}` with results shaped + annotated like search. 429 surfaces as 429 |
+| `GET /api/queue` | oidc session (scope) or machine bearer | all jobs, newest first, with status + errors; items also carry additive `id`/`created_at`/`artist`/`origin`/`requester`/`position` (1-based among queued in claim order, else null) alongside the legacy keys (1.6.0); reading it sweeps done jobs older than 1 hour into the download history (see below) |
+| `GET /api/history` | oidc session (scope) | download history: done jobs that left the active queue, newest first, capped at the last 100 |
+| `POST /api/clear-done` | oidc session (scope) | moves ALL done jobs from the active queue to history immediately, regardless of age; returns `{"ok": true, "moved": N}` |
+| `POST /api/enqueue` | oidc session (scope) | one job (`{source, id, title, url}`, plus optional `explicit: true` — see the ledger below), a playlist/set/album expansion (`{playlist_url}`), or a batch of known entries (`{source, entries: [{id, title, url}]}` — see batch enqueue below); dedup by origin id; returns `{queued, skipped, truncated, skipped_present, skipped_deleted}` for a playlist or batch, or the same fields plus `status: "queued"\|"already"\|"deleted"` for a single track. 1.6.0 adds the machine shape `{url, origin, title?, override_tombstone?}` (bare track url, url is source authority) answering distinct `status: "queued"\|"in_library"\|"already_queued"\|"tombstoned"` with `id`/`position`/`library_id`; legacy single shape keeps its status values and gains `dedupe_status` + `id`/`position` additively; `origin` on any shape persists on the job (and history) |
+| `POST /api/retry` | oidc session (scope) or machine bearer | re-queues a failed job by `{id}` (legacy `{job_id}` also works; only failed jobs); returns `{ok, id, job_id, status: "queued", position}` |
+| `POST /api/delete` | oidc session (scope) | deletes a finished download by library `id` (`{id: "yt:…"}`); removes the entry from `library.json`, its mp3 + cover jpg from disk, and its download-history rows, and tombstones it in the ledger; returns `{ok, id, deleted, history_purged, queue_purged}`; 404 when the id is not in the library |
+| `POST /api/tags` | oidc session (scope) | manual id3 editor (1.5.0): single `{id, artist?, title?, album?, year?, track_number?, lyrics?}` → `{ok, entry}`, or bulk `{ids, set:{artist?, album?}}` (ids cap 500) → per-id `{results:[{id, ok, entry?\|error?}]}`, partial success, each track atomic; downloaded tracks only, seed/unknown 404 like delete |
+| `POST /api/retag` | oidc session (scope) | manual correction re-trigger (1.5.0): `{ids:[…]}` or `{all:true}`, optional `force`/`dry_run`; async → `{job_id, queued}`, progress at `GET /api/retag/<job_id>` |
+| `GET /api/retag/<job_id>` | oidc session (scope) | `{state, done, total, changed, skipped_manual, errors, …}` plus per-track audit results |
+| `POST /api/cancel` | oidc session (scope) or machine bearer | cancels a job by `{id}` (legacy `{job_id}` also works); queued/failed jobs are removed at once, downloading/tagging jobs are flagged and the worker abandons them (job removed, partial file deleted); done jobs get 400; returns `{ok, id, job_id, status: "cancelled"\|"cancelling"}` |
 
 job lifecycle: `queued → downloading → tagging → done | failed`.
 3 workers (delegate-zero, below), 5s cooldown per worker after
@@ -256,7 +266,7 @@ bypasses tombstones — bringing a deleted track back stays an
 explicit single-track submission. combining `entries` with
 `playlist_url` or `id` is ambiguous and rejected. any malformed
 batch answers `400 {"error": …}` and queues nothing. auth is the
-same as every enqueue path (passcode session or machine bearer).
+same as every enqueue path (oidc session (scope) or machine bearer).
 
 **source-playlist facts (1.9.0).** the pond downloads music;
 playlists are la.playa's job. so the pond only
@@ -407,7 +417,7 @@ path (same leases, pacing and wall table — see below). spec:
 program lives in `delegate/` in this repo; `delegate/README.md` is
 the install/run guide for a fresh box.
 
-operator endpoints (passcode session or machine bearer):
+operator endpoints (oidc session (scope) or machine bearer):
 
 | method + path | what it does |
 |---|---|
@@ -606,7 +616,7 @@ a second instance is not a settings toggle, it is a second pond:
 "build the /add page (or the player) with
 `add_service_url=https://their-service`". the service url is baked in
 at build time from that variable — one build, one service. the new
-instance needs its own passcode (see `setup-secrets.py`), its own
+instance needs its own oidc client + secret in `.env`, its own
 youtube cookies, and its own cors allowlist entry for the client's
 origin. a setting that lets one /add page drive many services is
 deferred until someone actually needs it.

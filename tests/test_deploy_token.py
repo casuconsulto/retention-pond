@@ -18,12 +18,14 @@ class DeployTokenTest(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="retention-pond-token-")
         shutil.copy(os.path.join(REPO, "app.py"),
                     os.path.join(cls.tmp, "app.py"))
+        shutil.copy(os.path.join(REPO, "oidc_auth.py"),
+                    os.path.join(cls.tmp, "oidc_auth.py"))
         cls.port = _free_port()
         env = dict(os.environ)
         with open(os.path.join(cls.tmp, ".env"), "w") as f:
-            f.write("PASSCODE_SHA256=%s\nSESSION_SECRET=test-secret\n"
+            f.write("AUTH_CLIENT_POND_SECRET=test-client-secret\n"
                     "PORT=%d\nAUDIO_ROOT=%s\n" % (
-                        hashlib.sha256(b"test").hexdigest(), cls.port,
+                        cls.port,
                         os.path.join(cls.tmp, "audio")))
         cls.proc = subprocess.Popen(
             [sys.executable, "app.py"], cwd=cls.tmp, env=env,

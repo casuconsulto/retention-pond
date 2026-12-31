@@ -18,8 +18,8 @@ artifacts.
   delegate serves, suspect shows its streak, walled/cooldown show
   the local until-time, offline delegates listed dimmed with no
   stale wall state; no `delegates` field or an empty list renders
-  nothing, so an older service looks exactly as before), passcode
-  gate, recently-added from the service's public
+  nothing, so an older service looks exactly as before), unified-auth
+  login gate, recently-added from the service's public
   `/api/library.json` (newest 50 shown; the id map keeps the whole
   library so older history rows still resolve). delete buttons on the
   recently-added rows and on download-history rows whose track is
@@ -118,8 +118,10 @@ artifacts.
   the mp3s — `add.js` decides at render time from whether the registry
   exists (`canPlayInline()`), no config flag. the standalone origin
   must be in the service's `CORS_ORIGINS` or search/queue calls fail
-  cross-origin; the passcode session cookie is per-origin, so the
-  standalone page logs in once per device like any other client.
+  cross-origin; the unified-auth session cookie is host-only
+  SameSite=Lax, so login happens on the standalone add page (the
+  embedded copy links there) and cross-origin queue/search calls
+  from the player origin do not carry it.
 
 ## api contract
 
@@ -129,7 +131,8 @@ additive — `[{delegate_id, name, online, sources, active_leases,
 is_zero, wall: {<source>: {state, streak, cooldown_until}}}]`, and
 its absence renders nothing), `GET /api/library.json`
 (recently-added, public), `GET /api/queue` (auth check + queue poll),
-`POST /api/login` (passcode), `GET /api/search`, `POST /api/enqueue`,
+`GET /login` (unified auth redirect), `GET /api/session`
+(auth + csrf), `GET /api/search`, `POST /api/enqueue`,
 `POST /api/retry`, `POST /api/delete` (library id), `POST /api/cancel`
 (job id), `GET /api/history` (download history, newest first),
 `POST /api/clear-done` (move all done jobs to history now). it shows

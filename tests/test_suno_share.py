@@ -21,6 +21,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from http.server import ThreadingHTTPServer
@@ -32,7 +33,6 @@ import app
 SONG_ID = "1a5f882c-b97d-4759-84d0-709d57ea7f49"
 SHARE = "https://suno.com/s/uWtR4eT6J2Mw2zoo"
 SONG_URL = "https://suno.com/song/" + SONG_ID
-PASSCODE = "test-passcode-only-for-tests"
 
 
 class _FakeResponse:
@@ -138,9 +138,21 @@ class EnqueueShareTest(unittest.TestCase):
         for d in (app.STAGED_DIR, app.YT_DIR, app.SC_DIR,
                   app.SUNO_DIR):
             os.makedirs(d, exist_ok=True)
-        app.PASSCODE_SHA256 = hashlib.sha256(
-            PASSCODE.encode()).hexdigest()
-        app.SESSION_SECRET = "test-session-secret-only-for-tests"
+        rec = {"principal_id": "principal-test-1",
+               "username": "oz",
+               "scopes": ["openid", "profile", "pond:queue:read",
+                          "pond:queue:write",
+                          "pond:library:write"],
+               "csrf": "test-csrf",
+               "created_at": int(time.time()),
+               "expires_at": int(time.time()) + 86400,
+               "introspected_at": int(time.time())}
+        with open(os.path.join(cls.tmp, "oidc-sessions.json"),
+                  "w") as f:
+            json.dump({hashlib.sha256(
+                b"test-session-token").hexdigest(): rec}, f)
+        os.environ["POND_OIDC_SESSION_FILE"] = os.path.join(
+            cls.tmp, "oidc-sessions.json")
         app.ZERO_SOURCES = ["suno"]
         cls.real_resolve = app._resolve_suno_share_url
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
@@ -171,8 +183,9 @@ class EnqueueShareTest(unittest.TestCase):
                                           timeout=10)
         conn.request("POST", "/api/enqueue", json.dumps(body),
                      {"Content-Type": "application/json",
-                      "Cookie": app.COOKIE_NAME + "=" +
-                      app.session_token()})
+                      "X-CSRF-Token": "test-csrf",
+                      "Cookie": "__Host-pond_session="
+                      "test-session-token"})
         resp = conn.getresponse()
         data = json.loads(resp.read() or b"{}")
         conn.close()

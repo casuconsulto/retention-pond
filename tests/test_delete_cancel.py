@@ -2,8 +2,8 @@
 """delete + cancel tests for retention-pond 1.2.0.
 
 Starts the real app.py in a temp dir with test-only credentials
-(the passcode and session secret below are invented for this test and
-are never the live ones) and exercises POST /api/delete and
+(the client secret below is invented for this test and
+is never the live one) and exercises POST /api/delete and
 POST /api/cancel over HTTP.
 
 The download phase is faked: a stub yt-dlp that sleeps and exits 0
@@ -28,7 +28,20 @@ import urllib.error
 from datetime import datetime, timezone
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TEST_PASSCODE = "test-passcode-only-for-tests"
+
+
+def seed_oidc_session(tmp):
+    """seeded unified-auth property session beside the copied app
+    (real oidc flow: test_oidc_auth.py)."""
+    rec = {"principal_id": "principal-test-1", "username": "oz",
+           "scopes": ["openid", "profile", "pond:queue:read",
+                      "pond:queue:write", "pond:library:write"],
+           "csrf": "test-csrf", "created_at": int(time.time()),
+           "expires_at": int(time.time()) + 86400,
+           "introspected_at": int(time.time())}
+    with open(os.path.join(tmp, "oidc-sessions.json"), "w") as f:
+        json.dump({hashlib.sha256(
+            b"test-session-token").hexdigest(): rec}, f)
 # the stub yt-dlp sleeps this long per "download"; long enough to
 # cancel around it, short enough to keep the suite fast.
 STUB_SLEEP = 8
@@ -49,10 +62,10 @@ class DeleteCancelTest(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="retention-pond-test-")
         shutil.copy(os.path.join(REPO, "app.py"),
                     os.path.join(cls.tmp, "app.py"))
+        shutil.copy(os.path.join(REPO, "oidc_auth.py"),
+                    os.path.join(cls.tmp, "oidc_auth.py"))
         env = {
-            "PASSCODE_SHA256":
-                hashlib.sha256(TEST_PASSCODE.encode()).hexdigest(),
-            "SESSION_SECRET": "test-session-secret-only-for-tests",
+            "AUTH_CLIENT_POND_SECRET": "test-client-secret",
             "PORT": str(_free_port()),
             "AUDIO_ROOT": os.path.join(cls.tmp, "audio"),
         }
@@ -155,11 +168,8 @@ class DeleteCancelTest(unittest.TestCase):
         else:
             raise RuntimeError("test server did not come up")
         # log in once; the cookie is reused by every authed call.
-        status, headers, _ = cls._post_raw(
-            "/api/login", {"passcode": TEST_PASSCODE})
-        assert status == 200, "login failed in setUpClass"
-        cookie = headers.get("Set-Cookie", "")
-        cls.cookie = cookie.split(";", 1)[0]
+        seed_oidc_session(cls.tmp)
+        cls.cookie = "__Host-pond_session=test-session-token"
 
     @classmethod
     def tearDownClass(cls):
@@ -176,6 +186,8 @@ class DeleteCancelTest(unittest.TestCase):
         headers = {"Content-Type": "application/json"}
         if cookie:
             headers["Cookie"] = cookie
+
+            headers["X-CSRF-Token"] = "test-csrf"
         req = urllib.request.Request(
             cls.base + path,
             data=json.dumps(obj).encode(),

@@ -532,7 +532,20 @@ import socket
 import urllib.error
 import urllib.request
 
-TEST_PASSCODE = "test-passcode-only-for-tests"
+
+
+def seed_oidc_session(tmp):
+    """seeded unified-auth property session beside the copied app
+    (real oidc flow: test_oidc_auth.py)."""
+    rec = {"principal_id": "principal-test-1", "username": "oz",
+           "scopes": ["openid", "profile", "pond:queue:read",
+                      "pond:queue:write", "pond:library:write"],
+           "csrf": "test-csrf", "created_at": int(time.time()),
+           "expires_at": int(time.time()) + 86400,
+           "introspected_at": int(time.time())}
+    with open(os.path.join(tmp, "oidc-sessions.json"), "w") as f:
+        json.dump({hashlib.sha256(
+            b"test-session-token").hexdigest(): rec}, f)
 
 
 def _free_port():
@@ -551,6 +564,8 @@ class TagsHttpTest(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="pond-tags-test-")
         shutil.copy(os.path.join(REPO, "app.py"),
                     os.path.join(cls.tmp, "app.py"))
+        shutil.copy(os.path.join(REPO, "oidc_auth.py"),
+                    os.path.join(cls.tmp, "oidc_auth.py"))
         shutil.copy(os.path.join(REPO, "catalog_artists.json"),
                     os.path.join(cls.tmp, "catalog_artists.json"))
         port = _free_port()
@@ -562,9 +577,7 @@ class TagsHttpTest(unittest.TestCase):
             ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
              "-i", "sine=frequency=440:duration=1",
              "-codec:a", "libmp3lame", mp3], check=True)
-        env = {"PASSCODE_SHA256": hashlib.sha256(
-                   TEST_PASSCODE.encode()).hexdigest(),
-               "SESSION_SECRET": "test-session-secret",
+        env = {"AUTH_CLIENT_POND_SECRET": "test-client-secret",
                "PORT": str(port),
                "AUDIO_ROOT": os.path.join(cls.tmp, "audio"),
                "POND_ZERO_SOURCES": "suno"}
@@ -593,10 +606,8 @@ class TagsHttpTest(unittest.TestCase):
                         break
             except Exception:
                 time.sleep(0.2)
-        status, headers, _ = cls._post_raw(
-            "/api/login", {"passcode": TEST_PASSCODE}, cookie=None)
-        assert status == 200
-        cls.cookie = headers.get("Set-Cookie", "").split(";", 1)[0]
+        seed_oidc_session(cls.tmp)
+        cls.cookie = "__Host-pond_session=test-session-token"
 
     @classmethod
     def tearDownClass(cls):
@@ -614,6 +625,8 @@ class TagsHttpTest(unittest.TestCase):
             cookie = getattr(cls, "cookie", None)
         if cookie:
             headers["Cookie"] = cookie
+
+            headers["X-CSRF-Token"] = "test-csrf"
         req = urllib.request.Request(
             cls.base + path, data=json.dumps(obj).encode(),
             headers=headers, method="POST")
@@ -629,7 +642,7 @@ class TagsHttpTest(unittest.TestCase):
         return status, json.loads(body) if body else {}
 
     def _get(self, path, auth=True):
-        headers = {"Cookie": self.cookie} if auth else {}
+        headers = {"Cookie": self.cookie, "X-CSRF-Token": "test-csrf"} if auth else {}
         req = urllib.request.Request(self.base + path,
                                      headers=headers)
         try:

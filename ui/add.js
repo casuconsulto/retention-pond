@@ -5,9 +5,11 @@
 // (master + remotes: online/offline, per-source wall state, active
 // leases — the 2am "is anything downloading, and if not why" answer).
 // the service url comes from the page's
-// data-service attribute (baked by build.py from ADD_SERVICE_URL). auth is a
-// passcode session cookie from the service (/api/login) — the page
-// prompts once and stays logged in on this device. nothing here touches
+// data-service attribute (baked by build.py from ADD_SERVICE_URL). auth is
+// unified auth: /login on the service 303s to the IdP, the property
+// session cookie is host-only SameSite=Lax (so the embedded player
+// copy sends oz to the standalone add page to log in), and mutations
+// carry the session csrf token from /api/session. nothing here touches
 // the play log or the library index; downloads land in the library and
 // publish as versioned deltas (library pubsub, oz dec 20 2026).
 //
@@ -54,9 +56,9 @@
 
   var diskEl = document.getElementById('add-disk');
   var passEl = document.getElementById('add-pass');
-  var passInput = document.getElementById('add-passcode');
   var passErr = document.getElementById('add-pass-err');
-  var loginBtn = document.getElementById('add-login');
+  var loginLink = document.getElementById('add-login-link');
+  if (loginLink) loginLink.href = SERVICE + '/login?next=/';
   var mainEl = document.getElementById('add-main');
   var qInput = document.getElementById('add-q');
   var goBtn = document.getElementById('add-go');
@@ -104,10 +106,28 @@
   function setStatus(msg) {
     if (statusEl) statusEl.textContent = msg || '';
   }
+  var csrfToken = null;
   function svc(path, opts) {
     opts = opts || {};
     opts.credentials = 'include';
-    return fetch(SERVICE + path, opts);
+    var method = (opts.method || 'GET').toUpperCase();
+    if (method === 'GET' || csrfToken) {
+      if (csrfToken && method !== 'GET') {
+        opts.headers = Object.assign({}, opts.headers,
+          { 'X-CSRF-Token': csrfToken });
+      }
+      return fetch(SERVICE + path, opts);
+    }
+    return fetch(SERVICE + '/api/session', { credentials: 'include' })
+      .then(function (r) { return r.json(); })
+      .then(function (info) {
+        csrfToken = info.csrf || null;
+        if (csrfToken) {
+          opts.headers = Object.assign({}, opts.headers,
+            { 'X-CSRF-Token': csrfToken });
+        }
+        return fetch(SERVICE + path, opts);
+      });
   }
 
   // ---- disk + delegates (public endpoint, no auth needed) ---------------
@@ -203,7 +223,6 @@
     if (passEl) passEl.hidden = false;
     if (mainEl) mainEl.hidden = true;
     if (queueTimer) { clearInterval(queueTimer); queueTimer = null; }
-    if (passInput) passInput.focus();
   }
   function showMain() {
     authed = true;
@@ -215,70 +234,12 @@
     if (!queueTimer) queueTimer = setInterval(refreshQueue, 2000);
   }
   function checkAuth() {
-    svc('/api/queue').then(function (r) {
-      if (r.status === 401) { showPass(); return; }
-      if (!r.ok) throw new Error('queue check failed');
-      showMain();
-    }).catch(function () { showPass(); });
+    svc('/api/session').then(function (r) { return r.json(); })
+      .then(function (info) {
+        csrfToken = info.csrf || null;
+        if (info.authed) showMain(); else showPass();
+      }).catch(function () { showPass(); });
   }
-  // real <form> now (named password field + username field, so
-  // bitwarden sees a complete login form). submit runs the login;
-  // the form never posts natively.
-  var loginForm = document.getElementById('add-login-form');
-  if (loginForm) loginForm.addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var code = (passInput.value || '').trim();
-    if (!code) return;
-    loginBtn.disabled = true;
-    svc('/api/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ passcode: code }),
-    }).then(function (r) {
-      loginBtn.disabled = false;
-      if (r.status === 401) {
-        if (passErr) passErr.hidden = false;
-        if (passInput) { passInput.value = ''; passInput.focus(); }
-        return;
-      }
-      if (!r.ok) throw new Error('login failed');
-      passInput.value = '';
-      showMain();
-    }).catch(function () {
-      loginBtn.disabled = false;
-      if (passErr) passErr.hidden = false;
-    });
-  });
-
-  // passkey alternative (dec 17, 2026): mint an oz token via the
-  // player api ceremony (assets/passkey.js on the tunes origin),
-  // trade it for the pond session cookie. passcode form above
-  // stays as the fallback.
-  var passkeyBtn = document.getElementById('add-passkey-login');
-  if (passkeyBtn) passkeyBtn.addEventListener('click', function () {
-    if (!window.__playerPasskey) {
-      if (passErr) { passErr.textContent = 'passkey unavailable here — use the passcode.'; passErr.hidden = false; }
-      return;
-    }
-    passkeyBtn.disabled = true;
-    window.__playerPasskey.login().then(function (out) {
-      return svc('/api/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ oztoken: out.token }),
-      });
-    }).then(function (r) {
-      passkeyBtn.disabled = false;
-      if (!r.ok) throw new Error('login failed');
-      showMain();
-    }).catch(function (e) {
-      passkeyBtn.disabled = false;
-      if (passErr) {
-        passErr.textContent = (e && e.message) || 'passkey login failed — the passcode still works.';
-        passErr.hidden = false;
-      }
-    });
-  });
 
   // ---- omni-box ---------------------------------------------------------
   // one input, one button. the input decides: a pasted url (or a bare

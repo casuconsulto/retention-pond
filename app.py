@@ -3,6 +3,11 @@
 
 Single-process stdlib service (ThreadingHTTPServer + worker thread).
 Endpoints on 127.0.0.1:8471 by default. See task spec for the contract.
+
+human login is unified auth (spec unified-auth slice 2): oidc-lite
+code+PKCE against auth.casuconsulto.click, client `pond`, scopes
+pond:queue:read/write + pond:library:write. no passcode form, no
+player passkey trade. delegate + machine bearers unchanged.
 """
 import base64
 import difflib
@@ -14,6 +19,7 @@ import random
 import re
 import secrets
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -22,6 +28,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import oidc_auth
 
 VERSION = "1.9.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
@@ -102,18 +109,14 @@ if os.path.exists(_env_path):
             k, v = line.split("=", 1)
             ENV[k.strip()] = v.strip()
 
-PASSCODE_SHA256 = ENV.get("PASSCODE_SHA256", "")
-# passkey login trade (dec 17, 2026): the /add page mints an oz
-# token via the player api passkey ceremony, then trades it here
-# for the pond session cookie; validity is checked server-side
-# against the player api, never trusted from the client.
-PLAYER_API_URL = ENV.get(
-    "PLAYER_API_URL", "https://api.casuconsulto.click/player"
-).rstrip("/")
-SESSION_SECRET = ENV.get("SESSION_SECRET", "unset")
+# unified auth (slice 2): client secret from .env / environment,
+# distributed by the registry env_files. AUTH_ISSUER overrides the
+# IdP base (tests/stub only).
+def _oidc_env():
+    return {**os.environ, **ENV}
 ACOUSTID_KEY = ENV.get("ACOUSTID_KEY", "")
 # Machine bearer for casu-mcp (Dec 11, 2026): lets the shared MCP
-# server call authed routes without the passcode or session secret.
+# server call authed routes without a human session.
 # Empty = disabled, cookie auth unchanged.
 POND_MACHINE_TOKEN = ENV.get("POND_MACHINE_TOKEN", "")
 # yt-dlp proxy lever (1.5.5): POND_YTDLP_PROXY=socks5://127.0.0.1:40000
@@ -187,7 +190,8 @@ _seed_dirs = ENV.get("SEED_DIRS", "")
 if _seed_dirs.strip():
     SEED_DIRS = [d.strip() for d in _seed_dirs.split(",") if d.strip()]
 
-COOKIE_NAME = "tunes-add-session"
+COOKIE_NAME = "__Host-pond_session"  # unified-auth session
+OLD_COOKIE_NAME = "tunes-add-session"  # pre-cutover, never accepted
 MB_UA = "retention-pond/1.9.0 (https://tunes.casuconsulto.click; oz)"
 
 # ---------------------------------------------------------------- state
@@ -1455,25 +1459,39 @@ def seed_clip_ids():
 
 
 # ---------------------------------------------------------------- auth
-def session_token():
-    return hmac.new(SESSION_SECRET.encode(), b"tunes-add-session",
-                    hashlib.sha256).hexdigest()
+def oidc():
+    """unified-auth client for this surface (registry: client pond)."""
+    env = _oidc_env()
+    return oidc_auth.OIDCClient(
+        client_id=env.get("POND_OIDC_CLIENT_ID") or "pond",
+        secret_var=env.get("POND_OIDC_SECRET_VAR")
+        or "AUTH_CLIENT_POND_SECRET",
+        redirect_uri=env.get("POND_OIDC_REDIRECT_URI")
+        or "https://add.casuconsulto.click/auth/callback",
+        scopes=["pond:queue:read", "pond:queue:write",
+                "pond:library:write"],
+        cookie=COOKIE_NAME,
+        session_file=os.path.join(BASE, "oidc-sessions.json"),
+        session_file_var="POND_OIDC_SESSION_FILE",
+        old_cookies=(OLD_COOKIE_NAME,),
+        env=env)
 
 
-def authed(handler):
-    # Machine bearer (casu-mcp) first: constant-time, only when set.
+def principal(handler):
+    """('machine', None) | ('session', session) | (None, None).
+    machine bearer first (casu-mcp), then the oidc property
+    session; the old tunes-add-session cookie is never read."""
     if POND_MACHINE_TOKEN:
         auth = handler.headers.get("Authorization", "")
         if auth.startswith("Bearer ") and hmac.compare_digest(
                 auth[len("Bearer "):], POND_MACHINE_TOKEN):
-            return True
-    cookie = handler.headers.get("Cookie", "")
-    for part in cookie.split(";"):
-        part = part.strip()
-        if part.startswith(COOKIE_NAME + "="):
-            val = part[len(COOKIE_NAME) + 1:]
-            return hmac.compare_digest(val, session_token())
-    return False
+            return "machine", None
+    sess = oidc().live_session(handler.headers.get("Cookie", ""))
+    return ("session", sess) if sess else (None, None)
+
+
+def authed(handler):
+    return principal(handler)[0] is not None
 
 
 # ---------------------------------------------------------------- tagging
@@ -3889,16 +3907,49 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return {}
 
-    def _require_auth(self):
-        if not authed(self):
-            # drain the body first: an unread body poisons the
-            # keep-alive connection (caddy reuses backend connections,
-            # so the leftover bytes get parsed as the next request
-            # line and that request 501s). the response is still 401.
+    def _require_auth(self, scope=None):
+        """machine bearer passes; a human session needs `scope`
+        (when named) and, on mutations, the csrf token. drain the
+        body first on refusal: an unread body poisons the
+        keep-alive connection (caddy reuses backend connections)."""
+        who, sess = principal(self)
+        if who == "machine":
+            return True
+        if sess and (scope is None
+                     or oidc_auth.OIDCClient.require_scope(sess, scope)):
+            if self.command == "GET" or oidc_auth.OIDCClient.csrf_ok(
+                    sess, self.headers.get("x-csrf-token")):
+                self._session = sess
+                return True
             self._body()
-            self._json(401, {"error": "unauthorized"})
+            self._json(403, {"error": "csrf required"})
             return False
-        return True
+        self._body()
+        if sess:
+            self._json(403, {"error": (scope or "auth") + " required"})
+        else:
+            self._json(401, {"error": "unauthorized",
+                             "login_url": "/login"})
+        return False
+
+    def _send_headers(self, status, headers, body=b""):
+        self.send_response(status)
+        self._cors()
+        for k, v in headers:
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body:
+            self.wfile.write(body)
+
+    def _session_info(self):
+        who, sess = principal(self)
+        return {"ok": True, "authed": who is not None, "who": who,
+                "principal_id": sess["principal_id"] if sess else None,
+                "username": sess.get("username") if sess else None,
+                "scopes": sess.get("scopes") if sess else [],
+                "csrf": sess.get("csrf") if sess else None,
+                "login_url": "/login"}
 
     # -- routes
     def do_OPTIONS(self):
@@ -3911,7 +3962,7 @@ class Handler(BaseHTTPRequestHandler):
                              "GET, POST, PUT, PATCH, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers",
                              "Content-Type, Authorization, X-Lease-Id, "
-                             "X-Artifact-Sha256")
+                             "X-Artifact-Sha256, X-CSRF-Token")
             self.send_header("Vary", "Origin")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -4024,8 +4075,32 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._reject_delegate_bearer(path):
             return
+        if path == "/login":
+            who, sess = principal(self)
+            if sess:
+                return self._send_headers(
+                    303, [("Location", qs.get("next", ["/"])[0]
+                           if qs.get("next", ["/"])[0].startswith("/")
+                           and not qs.get("next", ["/"])[0]
+                           .startswith("//") else "/")])
+            status, headers, body = oidc().begin_login(
+                qs.get("next", ["/"])[0])
+            return self._send_headers(status, headers, body.encode())
+        if path == "/auth/callback":
+            status, headers, body, sess = oidc().handle_callback(
+                qs, self.headers.get("Cookie", ""))
+            if sess:
+                print("oidc login pond principal=%s"
+                      % sess["principal_id"], flush=True)
+            return self._send_headers(status, headers, body.encode())
+        if path == "/logout":
+            status, headers, body = oidc().end_session(
+                self.headers.get("Cookie", ""), "/")
+            return self._send_headers(status, headers, body.encode())
+        if path == "/api/session":
+            return self._json(200, self._session_info())
         if path == "/api/delegates":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:read"):
                 return
             return self._list_delegates()
         if path == "/api/status":
@@ -4059,17 +4134,17 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/library/events":
             return self._library_events(qs)
         if path == "/api/login":
-            return self._json(200, {"ok": True, "message": "POST passcode to log in"})
+            return self._json(200, self._session_info())
         if path == "/api/search":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:read"):
                 return
             return self._search(qs)
         if path == "/api/yt/channel":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:read"):
                 return
             return self._yt_channel(qs)
         if path == "/api/queue":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:read"):
                 return
             sweep_done_to_history()
             with state_lock:
@@ -4079,14 +4154,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, views)
         m = re.fullmatch(r"/api/retag/([^/]+)", path)
         if m:
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:read"):
                 return
             job = _retag_jobs.get(urllib.parse.unquote(m.group(1)))
             if not job:
                 return self._json(404, {"error": "no such retag job"})
             return self._json(200, retag_job_view(job))
         if path == "/api/history":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:read"):
                 return
             with state_lock:
                 hist = _job_views_locked(list(history))
@@ -4133,7 +4208,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             m = re.fullmatch(r"/api/delegates/([^/]+)", path)
             if m:
-                if not self._require_auth():
+                if not self._require_auth("pond:queue:write"):
                     return
                 return self._revoke_delegate(
                     urllib.parse.unquote(m.group(1)))
@@ -4154,7 +4229,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             m = re.fullmatch(r"/api/delegates/([^/]+)", path)
             if m:
-                if not self._require_auth():
+                if not self._require_auth("pond:queue:write"):
                     return
                 return self._patch_delegate(
                     urllib.parse.unquote(m.group(1)))
@@ -4178,7 +4253,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(401, {"error":
                                     "delegate token not valid here"})
         if path == "/api/delegates":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:write"):
                 return
             return self._create_delegate()
         if path == "/api/delegate/hello":
@@ -4197,33 +4272,46 @@ class Handler(BaseHTTPRequestHandler):
                 return self._delegate_complete(job_id)
             return self._delegate_fail(job_id)
         if path == "/api/login":
-            return self._login()
+            self._body()
+            return self._json(410, {"error": "login moved to /login "
+                                    "(unified auth)",
+                                    "login_url": "/login"})
+        if path == "/logout":
+            who, sess = principal(self)
+            if sess and not oidc_auth.OIDCClient.csrf_ok(
+                    sess, self.headers.get("x-csrf-token")):
+                self._body()
+                return self._json(403, {"error": "csrf required"})
+            self._body()
+            status, headers, body = oidc().end_session(
+                self.headers.get("Cookie", ""), "/")
+            return self._send_headers(status, headers, body.encode())
         if path == "/api/enqueue":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:write"):
                 return
             return self._enqueue()
         if path == "/api/retry":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:write"):
                 return
             return self._retry()
         if path == "/api/delete":
-            if not self._require_auth():
+            if not self._require_auth("pond:library:write"):
                 return
             return self._delete()
         if path == "/api/tags":
-            if not self._require_auth():
+            if not self._require_auth("pond:library:write"):
                 return
             return self._tags()
         if path == "/api/retag":
-            if not self._require_auth():
+            if not self._require_auth("pond:library:write"):
                 return
             return self._retag()
         if path == "/api/cancel":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:write"):
                 return
             return self._cancel()
         if path == "/api/clear-done":
-            if not self._require_auth():
+            if not self._require_auth("pond:queue:write"):
                 return
             return self._clear_done()
         # unknown path: drain the body for the same keep-alive reason
@@ -4254,6 +4342,9 @@ class Handler(BaseHTTPRequestHandler):
                                         "delegate name already exists"})
             token = secrets.token_urlsafe(32)
             record = {
+                "created_by_principal":
+                    (getattr(self, "_session", None) or {})
+                    .get("principal_id"),
                 "delegate_id": "dlg_" + secrets.token_hex(6),
                 "name": name,
                 "token_hash": hashlib.sha256(
@@ -4981,38 +5072,6 @@ class Handler(BaseHTTPRequestHandler):
             })
         self._json(200, payload)
 
-    def _login(self):
-        data = self._body()
-        if data.get("oztoken"):
-            if not self._validate_oztoken(data["oztoken"]):
-                return self._json(401, {"error": "bad oz token"})
-        else:
-            pw = data.get("passcode", "")
-            digest = hashlib.sha256(pw.encode()).hexdigest()
-            if not PASSCODE_SHA256 or not hmac.compare_digest(digest, PASSCODE_SHA256):
-                return self._json(401, {"error": "bad passcode"})
-        headers = {
-            "Set-Cookie": "%s=%s; HttpOnly; Secure; SameSite=None; Path=/; "
-                          "Max-Age=%d" % (COOKIE_NAME, session_token(), 30 * 86400)
-        }
-        self._json(200, {"ok": True}, extra_headers=headers)
-
-    def _validate_oztoken(self, token):
-        # ask the player api; any failure = not authed (the
-        # passcode path stays available either way).
-        if not isinstance(token, str) or not token:
-            return False
-        try:
-            req = urllib.request.Request(
-                PLAYER_API_URL + "/auth/validate",
-                data=json.dumps({"oztoken": token}).encode(),
-                headers={"Content-Type": "application/json"},
-                method="POST")
-            with urllib.request.urlopen(req, timeout=10) as r:
-                return r.status == 200
-        except Exception:
-            return False
-
     def _search(self, qs):
         q = (qs.get("q") or [""])[0].strip()
         source = (qs.get("source") or ["youtube"])[0]
@@ -5214,6 +5273,9 @@ class Handler(BaseHTTPRequestHandler):
         origin, origin_error = _clean_origin(data.get("origin"))
         if origin_error:
             return self._json(400, {"error": origin_error})
+        if not origin and getattr(self, "_session", None):
+            # audit attribution: who queued it, by principal
+            origin = "oidc:" + str(self._session["principal_id"])
         # source-playlist facts (1.9.0): caller may name the
         # playlist this submission came from on any shape;
         # playlist_url expansion derives it when unnamed (below).

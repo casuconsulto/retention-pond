@@ -34,9 +34,29 @@ class MachineTokenTest(unittest.TestCase):
         self.assertFalse(app.authed(h))
 
     def test_cookie_still_works(self):
-        h = FakeHandler(
-            {"Cookie": app.COOKIE_NAME + "=" + app.session_token()})
-        self.assertTrue(app.authed(h))
+        # seeded unified-auth property session
+        import hashlib, json, tempfile, time
+        tmp = tempfile.mkdtemp()
+        rec = {"principal_id": "principal-test-1", "username": "oz",
+               "scopes": ["pond:queue:read"], "csrf": "test-csrf",
+               "created_at": int(time.time()),
+               "expires_at": int(time.time()) + 86400,
+               "introspected_at": int(time.time())}
+        path = os.path.join(tmp, "oidc-sessions.json")
+        with open(path, "w") as f:
+            json.dump({hashlib.sha256(
+                b"test-session-token").hexdigest(): rec}, f)
+        os.environ["POND_OIDC_SESSION_FILE"] = path
+        try:
+            h = FakeHandler(
+                {"Cookie": "__Host-pond_session=test-session-token"})
+            self.assertTrue(app.authed(h))
+            # old passcode-era cookie never accepted
+            h = FakeHandler(
+                {"Cookie": "tunes-add-session=whatever"})
+            self.assertFalse(app.authed(h))
+        finally:
+            del os.environ["POND_OIDC_SESSION_FILE"]
 
 
 if __name__ == "__main__":

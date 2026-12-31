@@ -32,7 +32,6 @@ import urllib.error
 import urllib.parse
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TEST_PASSCODE = "test-passcode-only-for-tests"
 TEST_MACHINE = "test-machine-token-only-for-tests"
 CHAN_ID = "UC" + "a" * 22
 
@@ -105,10 +104,10 @@ class YtChannelTest(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix="retention-pond-ytchan-")
         shutil.copy(os.path.join(REPO, "app.py"),
                     os.path.join(cls.tmp, "app.py"))
+        shutil.copy(os.path.join(REPO, "oidc_auth.py"),
+                    os.path.join(cls.tmp, "oidc_auth.py"))
         env = {
-            "PASSCODE_SHA256":
-                hashlib.sha256(TEST_PASSCODE.encode()).hexdigest(),
-            "SESSION_SECRET": "test-session-secret-only-for-tests",
+            "AUTH_CLIENT_POND_SECRET": "test-client-secret",
             "POND_MACHINE_TOKEN": TEST_MACHINE,
             "POND_ZERO_SOURCES": "suno",
             "POND_YTDLP_429_BACKOFF": "0",

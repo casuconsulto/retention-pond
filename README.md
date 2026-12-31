@@ -5,8 +5,9 @@ everyone involved, opinions about metadata. paste a YouTube,
 SoundCloud, or Suno link (or search YouTube and SoundCloud), and it
 downloads the audio, tags it properly, fetches lyrics and cover art,
 and drops a finished mp3 in a folder. one python file, json state, no
-database, no accounts — one shared passcode per instance, operated by
-staff, not by end users. a pond, technically: things go in, tagged
+database, no local accounts — unified auth (oidc client of
+https://auth.casuconsulto.click, scopes pond:queue:read/write +
+pond:library:write), operated by staff, not by end users. a pond, technically: things go in, tagged
 mp3s come out.
 
 it powers the `/add` page of la.playa, the author's music player
@@ -16,8 +17,8 @@ this is v1.9.0; version history: [CHANGELOG.md](CHANGELOG.md).
 
 ## what the operator does
 
-1. open the client, log in once with the passcode (stays logged in on
-   that device for 30 days).
+1. open the client, log in once through unified auth (property
+   session 24h, silent re-authorize while the IdP session lives).
 2. type an artist/song, or paste a YouTube / SoundCloud / Suno link.
    tap queue. several search results can be queued at once.
 3. watch the queue. failed jobs show an error and a retry button.
@@ -55,7 +56,8 @@ git clone https://github.com/casuconsulto/retention-pond.git
 cd retention-pond
 python3.12 -m venv venv
 venv/bin/pip install -r requirements.txt
-python3 setup-secrets.py   # type a passcode twice; paste the printed lines into `.env`
+# put AUTH_CLIENT_POND_SECRET=<oidc client secret> in `.env`
+# (distributed by the registry env_files; never committed)
 ```
 
 then place your YouTube cookies export as `cookies.txt` next to
@@ -123,7 +125,8 @@ version in [docs/history.md](docs/history.md); the shape:
 - `GET /api/library/snapshot`, `GET /api/library/events` — sync once,
   then follow versioned library deltas over server-sent events
   instead of polling `library.json`
-- `POST /api/login` — passcode login (session cookie)
+- `GET /login` — unified-auth redirect; `GET /auth/callback`
+  mints the session; `GET /api/session` — auth + csrf
 - `GET /api/search`, `GET /api/yt/channel` — search / channel listing
 - `GET /api/queue`, `GET /api/history`, `POST /api/clear-done`
 - `POST /api/enqueue` — one track, a playlist url, or a batch of
@@ -140,7 +143,7 @@ version in [docs/history.md](docs/history.md); the shape:
 
 a second instance is a second pond: build the client with
 `add_service_url=https://their-service` (baked in at build time — one
-build, one service), and give the new instance its own passcode,
+build, one service), and give the new instance its own oidc client,
 YouTube cookies, and cors allowlist entry for the client's origin.
 moving an existing pond, and what to carry, is in
 [docs/history.md](docs/history.md).
@@ -151,10 +154,10 @@ moving an existing pond, and what to carry, is in
 the file server with no auth: anyone who knows the service's url can
 list the library and fetch any track. on a lan that audience is the
 office, not the internet — but if the downloads must be private, serve
-the audio behind auth instead. the passcode keeps strangers from
-queueing downloads on your box; it does not give per-user accounts,
-and anyone holding it can make the box download arbitrary urls. keep
-it with staff only.
+the audio behind auth instead. unified-auth scopes keep strangers
+from queueing downloads on your box; anyone granted
+pond:queue:write can make the box download arbitrary urls. keep
+that grant with staff only.
 
 ## fragility worth knowing
 

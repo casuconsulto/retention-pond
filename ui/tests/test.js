@@ -80,7 +80,7 @@ const addJs = fs.readFileSync(addJsPath, 'utf8');
 const html = `<!DOCTYPE html><html><body>
 <div id="add" data-service="https://add.casuconsulto.click">
   <div id="add-disk"><p></p><div class="bar"><i></i></div></div>
-  <div id="add-pass" hidden><input id="add-passcode"><p id="add-pass-err" hidden></p><button id="add-login">log in</button></div>
+  <div id="add-pass" hidden><a id="add-login-link" href="/login">log in</a><p id="add-pass-err" hidden></p></div>
   <div id="add-main">
     <input id="add-q"><button id="add-go">go</button>
     <button id="add-select-toggle" hidden>select multiple</button>
