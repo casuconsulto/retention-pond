@@ -4,7 +4,8 @@ a small music download-and-tag service with, unfortunately for
 everyone involved, opinions about metadata. paste a YouTube,
 SoundCloud, or Suno link (or search YouTube and SoundCloud), and it
 downloads the audio, tags it properly, fetches lyrics and cover art,
-and drops a finished mp3 in a folder. one python file, json state, no
+and drops a finished mp3 in a folder. one javascript (bun) file
+(app.mjs; python app.py kept as rollback), json state, no
 database, no local accounts — unified auth (oidc client of
 https://auth.casuconsulto.click, scopes pond:queue:read/write +
 pond:library:write), operated by staff, not by end users. a pond, technically: things go in, tagged
@@ -13,7 +14,7 @@ mp3s come out.
 it powers the `/add` page of la.playa, the author's music player
 ([player](https://github.com/casuconsulto/player) repo), and runs
 standalone just as well for anyone who wants their own pond.
-this is v1.9.0; version history: [CHANGELOG.md](CHANGELOG.md).
+this is v2.0.0; version history: [CHANGELOG.md](CHANGELOG.md).
 
 ## what the operator does
 
@@ -39,9 +40,11 @@ see [docs/history.md](docs/history.md).)
   mini-pc. not a phone.
 - disk: mp3s at 192k run ~4–8 mb per track, so ~5 gb per 1,000 tracks,
   plus headroom. the client shows free disk on the page.
-- python 3.12, ffmpeg, node (v22), and fpcalc (chromaprint, for
-  acoustid fingerprinting). python packages are pinned in
-  `requirements.txt` (yt-dlp chief among them).
+- bun, ffmpeg, node (v22), and fpcalc (chromaprint, for acoustid
+  fingerprinting). yt-dlp runs as a subprocess binary from the
+  retained venv (`venv/bin/yt-dlp`, pinned in `requirements.txt`
+  with its yt-dlp-ejs plugin); the service itself is javascript
+  with no npm dependencies.
 - a YouTube cookies export (`cookies.txt`, from a desktop chrome) —
   YouTube downloads fail without valid cookies, and they expire every
   few months.
@@ -65,7 +68,8 @@ then place your YouTube cookies export as `cookies.txt` next to
 (`chmod 600 .env cookies.txt`). run it:
 
 ```sh
-venv/bin/python app.py          # listens on 127.0.0.1:8471 by default
+bun app.mjs                     # listens on 127.0.0.1:8471 by default
+# rollback: venv/bin/python app.py (same state files)
 ```
 
 or as a service (edit the paths in `tunes-add.service` to match your
@@ -94,7 +98,7 @@ documented in [docs/history.md](docs/history.md).
 
 ## how it works
 
-`app.py` is the whole service: stdlib http, a job queue
+`app.mjs` is the whole service: bun http, a job queue
 (`queued → downloading → tagging → done | failed`, 3 workers, paced
 with cooldowns), and json state files (`queue.json`, `library.json`,
 `history.json`, `ledger.json`) beside it. downloads run through
@@ -111,8 +115,10 @@ authoritative here. that exists because YouTube sometimes walls one
 ip while the same tracks extract cleanly from another. the delegate
 program is in `delegate/` with its own install guide.
 
-the web client is in `ui/`; tests are in `tests/`
-(`python3 -m unittest discover -s tests`).
+the web client is in `ui/`; tests are in `tests-js/`
+(`bun test tests-js/`, plus the py-vs-js differential harness
+`bun tests-js/differential.mjs`) and the python rollback suite in
+`tests/` (`python3 -m unittest discover -s tests`).
 
 ## api summary
 

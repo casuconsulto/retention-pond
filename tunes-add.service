@@ -1,14 +1,29 @@
 [Unit]
-Description=tunes-add download/tag service for the tunes player
+Description=tunes-add download/tag service for the tunes player (retention-pond/retention-pond@prod)
 After=network.target
 
 [Service]
 Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/tunes-add
-ExecStart=/home/ubuntu/tunes-add/venv/bin/python /home/ubuntu/tunes-add/app.py
+# javascript (bun) port 2026-12-31, prod-direct; python app.py /
+# oidc_auth.py + venv stay on the box as rollback (restore
+# tunes-add.service.pre-js-port as the unit, daemon-reload,
+# restart). the venv also still provides the yt-dlp subprocess
+# binary (venv/bin/yt-dlp + yt-dlp-ejs plugin) the js service
+# invokes exactly as python did.
+# binds 127.0.0.1:8471 (PORT in .env); caddy terminates tls and
+# proxies add.casuconsulto.click to it.
+# resident: 3 download workers + library sse; shared-services pool
+# tenant with dedicated unit earned by the workers.
+# TimeoutStopSec: library sse streams are long-lived; cap graceful
+# stop so restarts don't hang on them (clients resync snapshot).
+ExecStart=/home/ubuntu/.bun/bin/bun /home/ubuntu/tunes-add/app.mjs
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=5
+MemoryHigh=96M
+MemoryMax=192M
 
 [Install]
 WantedBy=multi-user.target

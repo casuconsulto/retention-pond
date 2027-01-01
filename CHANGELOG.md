@@ -1,5 +1,25 @@
 # changelog
 
+## 2.0.0 — 2026-12-31
+
+- javascript (bun) port of the master service, prod-direct
+  (oz python->js estate pass): app.mjs + oidc_auth.mjs + id3.mjs
+  replace app.py + oidc_auth.py + mutagen in the unit. routes,
+  auth cookies/session file, state json shapes, delegate protocol
+  and worker semantics unchanged; existing sessions and queued
+  jobs survive the flip. yt-dlp remains a subprocess binary from
+  the retained venv (yt-dlp-ejs plugin + node n-signature);
+  ffmpeg/ffprobe/fpcalc stay system subprocesses. python + venv
+  kept on box and in repo as rollback
+  (tunes-add.service.pre-js-port).
+- proof: bun test tests-js/ (22), differential py-vs-js twin-dir
+  harness tests-js/differential.mjs (61 checks: routes/auth/
+  enqueue shapes/delegate claim-upload-complete/tags/delete/
+  state files/process_job download).
+- delegate/pond_delegate.py unchanged (runs on other machines,
+  protocol identical); its js port is a named deferred scope
+  call, not folded silently.
+
 ## delegate 1.4.1 — 2026-12-22
 
 - oversize artifacts (>50mb master cap) refused locally before

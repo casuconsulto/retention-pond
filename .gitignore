@@ -10,3 +10,9 @@ __pycache__/
 tmp/
 *.bak
 tag-cache.json
+history.json
+ledger.json
+delegates.json
+retag-jobs.json
+oidc-sessions.json
+staged/
