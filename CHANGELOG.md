@@ -1,5 +1,16 @@
 # changelog
 
+## 2.1.0 — 2027-01-01
+
+- suno visibility on library entries (oz 2027-01-01: keep the
+  simlish takes in la.playa's "suno — added", move the published
+  ones from added into "suno — published"). suno ingest records
+  `suno_public` from the clip api's `is_public`; delegate
+  completion accepts a boolean `metadata.suno_public`; entries
+  ingested before the field existed are backfilled from the clip
+  api at boot (paced, failures stay null and retry next boot).
+  la.playa groups on the field; audio files and urls do not move.
+
 ## 2.0.0 — 2026-12-31
 
 - javascript (bun) port of the master service, prod-direct

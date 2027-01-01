@@ -149,6 +149,22 @@ describe("pure helpers", () => {
   });
 });
 
+describe("suno_public backfill", () => {
+  test("no-op when every suno entry already carries a boolean", async () => {
+    const before = app._state.library;
+    app._state.library = [
+      { id: "suno:aaa", source: "suno", suno_public: true },
+      { id: "suno:bbb", source: "suno", suno_public: false },
+      { id: "yt:ccc", source: "youtube", suno_public: null },
+    ];
+    try {
+      expect(await app.backfill_suno_public()).toBe(0);
+    } finally {
+      app._state.library = before;
+    }
+  });
+});
+
 describe("id3", () => {
   function make_mp3() {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pond-id3-"));

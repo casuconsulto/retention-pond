@@ -32,7 +32,7 @@ import { fileURLToPath } from "node:url";
 import * as oidc_auth from "./oidc_auth.mjs";
 import { read_id3_fields, write_id3_file } from "./id3.mjs";
 
-export const VERSION = "2.0.0";
+export const VERSION = "2.1.0";
 const BASE = path.dirname(fileURLToPath(import.meta.url));
 const QUEUE_FILE = path.join(BASE, "queue.json");
 const LIBRARY_FILE = path.join(BASE, "library.json");
@@ -1552,6 +1552,36 @@ async function suno_clip(clip_id) {
     `Suno clip ${clip_id}`, { headers: { "User-Agent": SUNO_UA } });
 }
 
+// one-time-per-entry backfill (2.1.0): suno entries ingested
+// before suno_public existed get it from the clip api at boot,
+// paced like every other suno call. failures leave null (the
+// track stays in suno-added) and retry next boot; only an
+// explicit boolean is_public is recorded.
+async function backfill_suno_public() {
+  const missing = library.filter((e) => e && e.source === "suno"
+    && typeof e.suno_public !== "boolean"
+    && typeof e.id === "string" && e.id.startsWith("suno:"));
+  if (!missing.length) return 0;
+  let filled = 0;
+  for (const entry of missing) {
+    try {
+      const clip = await suno_clip(entry.id.slice(5));
+      if (typeof clip.is_public === "boolean") {
+        entry.suno_public = clip.is_public;
+        filled += 1;
+      }
+    } catch (e) {
+      console.log(`suno_public backfill ${entry.id}: ${e}`);
+    }
+  }
+  if (filled) {
+    save_library();
+    console.log(`suno_public backfill: ${filled}/${missing.length} ` +
+                "entries updated");
+  }
+  return filled;
+}
+
 async function suno_playlist(playlist_id) {
   await pace("suno", [2.0, 5.0], `Suno playlist ${playlist_id}`);
   return fetch_with_retry(SUNO_PLAYLIST_API.replace("%s", playlist_id),
@@ -2768,10 +2798,17 @@ async function process_job(job) {
     let uploader = "";
     let artist, title, album, date, genre, thumb, origin_url, info;
     let stem, subdir, mp3_path, cover_url, jpg_path;
+    // suno visibility at ingest (2.1.0, oz 2027-01-01): la.playa
+    // groups public pond-added suno with the published section and
+    // keeps private takes (the simlish set) in suno-added. the
+    // clip api's is_public is the authority; unknown stays null.
+    let suno_public = null;
     if (source === "suno") {
       // suno: public clip API + no-credit decrypt route
       const clip_id = origin_id;
       const clip = await suno_clip(clip_id);
+      suno_public = typeof clip.is_public === "boolean"
+        ? clip.is_public : null;
       const md = clip.metadata || {};
       artist = clip.display_name || clip.handle || "";
       title = clip.title || "";
@@ -3008,6 +3045,7 @@ async function process_job(job) {
       added_at: now_iso(),
       origin_url,
       source,
+      suno_public: source === "suno" ? suno_public : null,
       lyrics: lyrics_plain,
       synced_lyrics: lyrics_synced,
       tag_source,
@@ -4552,7 +4590,14 @@ async function _delegate_complete(ctx, job_id) {
       cover_url, added_at: now_iso(),
       origin_url: job.origin_url ||
         _default_origin_url(source, origin_id),
-      source, lyrics, synced_lyrics: synced,
+      source,
+      // delegate metadata is untrusted, but a boolean visibility
+      // claim only moves a track between la.playa sections; the
+      // boot backfill re-checks nulls against the clip api.
+      suno_public: source === "suno"
+        && typeof metadata.suno_public === "boolean"
+        ? metadata.suno_public : null,
+      lyrics, synced_lyrics: synced,
       tag_source: correction.tag_source,
       tag_confidence: correction.tag_confidence,
       tag_review: correction.tag_review,
@@ -5457,6 +5502,8 @@ function main() {
   fs.mkdirSync(TMP_DIR, { recursive: true });
   fs.mkdirSync(STAGED_DIR, { recursive: true });
   load_state();
+  backfill_suno_public()
+    .catch((e) => console.log(`suno_public backfill died: ${e}`));
   for (let i = 0; i < MAX_WORKERS; i++) {
     worker_loop().catch((e) => console.log(`worker died: ${e}`));
   }
@@ -5477,7 +5524,8 @@ export {
   _resolve_yt_channel_input, _split_library_id, _suno_share_code,
   _track_state_locked, _validate_batch_entries,
   _validate_tag_fields, _write_id3, _yt_breaker_status,
-  apply_tag_edit, artist_matches, canonical_artist, claim_jobs,
+  apply_tag_edit, artist_matches, backfill_suno_public,
+  canonical_artist, claim_jobs,
   clean_title, clear_done_to_history, correct_tags,
   entry_file_path, library_events_since, library_snapshot,
   load_state, now_iso, record_delegate_outcome, sanitize,
